@@ -14,22 +14,54 @@ the Azure response headers; the HTML also carries the restrictive content policy
 
 ## Azure Static Web Apps
 
-Publish **only** `portal/` as the static content. Use these settings in the Azure
-GitHub deployment workflow:
+Target preview: https://happy-water-081843810.4.azurestaticapps.net/
 
-| Setting | Value |
-| --- | --- |
-| Branch | `main` |
-| Build preset | Custom |
-| App location | `/portal` |
-| API location | Empty |
-| Output location | Empty |
-| `skip_app_build` | `true` |
+The workflow [Deploy admin login preview](../.github/workflows/azure-static-web-apps-happy-water-081843810.yml)
+deploys from `main`. It copies only the four public static files into a clean
+publish directory, skips app/API builds, and never publishes the native app,
+bridge, infrastructure, documentation or repository files. No Function App or
+database is needed for this stage. It uses the existing Static Web App and does
+not create or upgrade Azure resources.
 
-Keep the Azure-generated deployment secret reference. Never put a deployment
-token in source code. The repository's paused native app and bridge files must
-not be included in the static website. No generated Azure deployment workflow
-was present in the repository when this page was prepared.
+### Run the deployment
+
+Azure added the site's workflow and deployment-secret reference. This workflow
+preserves that reference and Azure's GitHub identity-token authentication. Open
+**Actions → Deploy admin login preview** in GitHub. A change to the portal or its
+workflow on `main` starts deployment automatically; **Run workflow** on `main`
+also runs it manually. Once it succeeds, open the preview URL above.
+
+### If the site's deployment secret is missing
+
+1. In Azure Portal, open the **admin** Static Web App whose default domain is
+   `happy-water-081843810.4.azurestaticapps.net`. Confirm the resource is in
+   `SimpleProdcutGroup`.
+2. Open **Manage deployment token** and copy the token privately. This token
+   grants deployment access to the selected site. Do not use the Budget site's
+   token, paste it into chat, or commit it to a file.
+3. Open the GitHub repository's **Settings → Secrets and variables → Actions →
+   New repository secret**. Set the name to `AZURE_STATIC_WEB_APPS_API_TOKEN_HAPPY_WATER_081843810`
+   and the value to that token. If this exact secret already exists, check it
+   belongs to the admin site; no additional secret is needed.
+4. Under **Actions → Deploy admin login preview**, choose **Run workflow** on
+   `main`. Later changes to the portal will deploy automatically.
+5. Wait for the workflow to succeed, then open the public URL above. It should
+   show **Stage 1 · Login preview**. Sign-in remains disconnected.
+
+The GitHub token has `contents: read` only. The separate `id-token: write`
+permission allows the workflow to request the identity token used by Azure's
+deployment authentication; it does not grant repository write access. The Azure
+deployment token is used only by this production workflow; no pull-request
+workflows use it. No runtime npm packages are installed for deployment. The site
+content policy blocks outgoing connections and form submission. The Azure
+response headers also block framing and caching. Rotating or removing the Azure
+token requires updating or removing this repository secret.
+
+If Azure created another deployment workflow later, disable that duplicate or
+use just this workflow to avoid concurrent publishers. If GitHub reports that
+the deployment secret is missing, complete step 3 and run the workflow again.
+If Azure reports an invalid deployment token, confirm it came from the admin
+Static Web App and replace the secret. Never post the raw token in diagnostics.
 
 ## Stage boundary
 
