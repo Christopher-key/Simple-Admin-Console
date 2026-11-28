@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+*.pyc
+.azure-static-site/
+.azure-managed-api/
+api/local.settings.json
+.env
+.env.*
+!.env.example

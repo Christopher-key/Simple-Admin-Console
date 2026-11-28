@@ -1,9 +1,10 @@
 # Simple Admin Console
 
-Stage 1 contains a standalone administrator **login page preview** in [portal/](portal/).
-Sign-in is not connected. Use sample details only; do not enter real credentials.
+The administrator website lives in [portal/](portal/) with a separate managed
+authentication API in [api/](api/). It supports one privately enrolled administrator,
+temporary failed-attempt locks, expiring sessions and private Cloud Shell recovery.
 
-See [the portal guide](portal/README.md) for local preview and Azure deployment.
-The GitHub Actions workflow deploys the login preview to
+See [administrator setup and recovery](ADMIN-LOGIN.md) before entering credentials.
+The GitHub Actions workflow deploys the administrator website and API to
 https://happy-water-081843810.4.azurestaticapps.net/ using Azure's generated secret reference.
-No dashboard or live service controls are enabled at this stage.
+No Budget accounts, financial records or live service controls are connected.

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
     <title>Administrator sign-in · Simple Admin Console</title>
     <link rel="stylesheet" href="styles.css">
     <script src="login.js" defer></script>
@@ -18,7 +18,7 @@
           <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
           <span>Simple<span class="brand-subtitle">Admin Console</span></span>
         </a>
-        <span class="stage-label"><span aria-hidden="true"></span> Stage 1 · Login preview</span>
+        <span class="stage-label" id="sign-in-status" data-state="checking" role="status" aria-live="polite" aria-atomic="true"><span aria-hidden="true"></span><span id="status-label">Checking sign-in</span></span>
       </header>
 
       <main class="login-layout" id="sign-in">
@@ -26,7 +26,7 @@
           <div class="intro-content">
             <p class="eyebrow">Simple Admin Console</p>
             <h1 id="intro-title">A dedicated space<br>for service control.</h1>
-            <p class="intro-description">One place to keep an eye on your services and manage what comes next.</p>
+            <p class="intro-description">A separate sign-in for authorized administrators. Service controls will be connected in a later stage.</p>
           </div>
 
           <div class="console-illustration" aria-hidden="true">
@@ -48,41 +48,42 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
             </span>
             <p class="eyebrow">Administrator access</p>
-            <h2 id="login-title">Welcome back.</h2>
-            <p>Sign in to your admin workspace.</p>
+            <h2 id="login-title">Administrator sign-in</h2>
+            <p id="access-description">Sign in with your administrator account.</p>
           </div>
 
-          <aside class="preview-notice" aria-label="Preview information">
-            <span class="notice-icon" aria-hidden="true">i</span>
-            <p><strong>Login page preview</strong><br>Use sample details only. Never enter a real password. The account service is not connected yet.</p>
-          </aside>
+          <p class="feedback" id="script-unavailable">JavaScript is required to sign in.</p>
 
-          <p class="feedback" id="script-unavailable">JavaScript is required for this preview. Sign-in is not connected.</p>
-
-          <form id="login-form" autocomplete="off" aria-describedby="preview-details">
+          <form id="login-form" method="post" aria-describedby="sign-in-details" aria-busy="true">
             <div class="field">
               <label for="admin-id">Administrator ID</label>
-              <input id="admin-id" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Enter a sample administrator ID" maxlength="128" required aria-describedby="preview-details">
+              <input id="admin-id" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Enter your administrator ID" maxlength="128" required disabled>
             </div>
 
             <div class="field">
               <label for="admin-password">Password</label>
               <div class="password-field">
-                <input id="admin-password" type="password" autocomplete="off" placeholder="Enter a sample password" maxlength="256" required aria-describedby="preview-details">
+                <input id="admin-password" type="password" autocomplete="current-password" placeholder="Enter your password" maxlength="256" required disabled>
                 <button class="password-toggle" id="password-toggle" type="button" aria-label="Show password" aria-controls="admin-password" aria-pressed="false" hidden>Show</button>
               </div>
             </div>
 
-            <button class="submit-button" id="submit-button" type="submit" disabled><span>Preview sign-in</span><span aria-hidden="true">→</span></button>
-            <p class="form-note" id="preview-details">No credentials are sent or saved. Account setup and recovery are reserved for the next stage.</p>
-            <p class="feedback" id="form-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+            <button class="submit-button" id="submit-button" type="submit" disabled><span id="submit-label">Sign in</span><span aria-hidden="true">→</span></button>
+            <p class="form-note" id="sign-in-details">Use the administrator account configured by your console operator.</p>
           </form>
+
+          <div class="session-panel" id="session-panel" hidden>
+            <p id="session-description">Service controls are not connected yet.</p>
+            <button class="submit-button" id="sign-out-button" type="button">Sign out</button>
+          </div>
+
+          <p class="feedback" id="form-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
 
           <div class="form-footer"><span aria-hidden="true">◇</span> Reserved for authorized administrators</div>
         </section>
       </main>
 
-      <footer class="page-footer"><span>Simple Admin Console</span><span>No live service connection in this preview</span></footer>
+      <footer class="page-footer"><span>Simple Admin Console</span><span>Administrator authentication</span></footer>
     </div>
   </body>
 </html>
