@@ -7,6 +7,7 @@ on:
       - "portal/**"
       - "api/**"
       - "tools/**"
+      - "verification/**"
       - ".github/workflows/azure-static-web-apps-happy-water-081843810.yml"
   workflow_dispatch:
 
@@ -53,6 +54,14 @@ jobs:
           npm run check --prefix api
           npm test --prefix api
           python3 -m unittest discover -s tools -p 'test_*.py'
+
+      - name: Install locked browser verification dependency
+        working-directory: verification/browser
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Verify browser origin and privacy protections
+        working-directory: verification/browser
+        run: npm test
 
       - name: Prepare isolated website and managed API packages
         run: |

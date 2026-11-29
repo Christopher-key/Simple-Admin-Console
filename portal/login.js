@@ -145,6 +145,9 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
       method,
       credentials: "same-origin",
       mode: "same-origin",
+      // A no-referrer document plus same-origin mode can produce Origin:null.
+      // Share only the public origin with our own API, never page paths/queries.
+      referrerPolicy: "strict-origin",
       cache: "no-store",
       redirect: "error",
       headers,

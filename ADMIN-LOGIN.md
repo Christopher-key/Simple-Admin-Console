@@ -160,3 +160,10 @@ cookie/session handling, CSRF rejection, bounded request bodies and conditional
 Blob writes. The private Python enrollment verifier is also exercised against
 the JavaScript backend. No actual account or Budget record belongs in fixtures,
 logs or GitHub commits.
+
+Browser-level checks in `verification/browser` verify the actual request-origin
+and referrer behavior, including a synthetic page with a private path/query.
+API requests use `strict-origin` to send only the public site origin. Page
+navigation keeps `no-referrer`; same-origin mode, cookie scope, redirect blocking
+and the server's exact-origin check remain enforced. The browser dependency is
+used only for verification and is excluded from the deployed website and API.
