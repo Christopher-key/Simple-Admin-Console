@@ -142,6 +142,9 @@ test('concurrent failures and retried CAS callbacks cannot bypass the lock', asy
   assert.deepEqual((await store.read()).security, { failedAttempts: 5, lockedUntil: now() + LIFETIME });
   assert.deepEqual((await store.read()).sessions, []);
   assert.ok(store.calls > 5, 'conflicting writes reran mutators against newer state');
+  assert.equal((await store.read()).audit.totalFailedLogins, 5);
+  assert.equal((await store.read()).audit.events.filter(event => event.kind === 'login_failed').length, 5);
+  assert.equal((await store.read()).audit.events.filter(event => event.kind === 'account_locked').length, 1);
 });
 
 test('a login burst caps active KDF work and releases capacity after completion', async () => {
@@ -152,6 +155,7 @@ test('a login burst caps active KDF work and releases capacity after completion'
   assert.equal(rejected.length, 2);
   assert.ok(rejected.every(result => error(429, 'auth_busy')(result.reason)));
   assert.deepEqual((await store.read()).security, { failedAttempts: 0, lockedUntil: 0 });
+  assert.equal((await store.read()).audit.totalFailedLogins, 0, 'busy requests are not credential-checked failures');
   assert.ok((await login(auth)).token, 'completed KDF work frees capacity for a later login');
   await assert.rejects(login(auth, 'the wrong administrator password'), error(401, 'invalid_credentials'));
   assert.ok((await login(auth)).token, 'failed authentication also leaves capacity available');
@@ -242,4 +246,122 @@ test('storage and runtime errors become a generic unavailable error', async () =
   for (const call of [() => login(auth), () => auth.session('token'), () => auth.logout('token')]) {
     await assert.rejects(call(), value => error(503, 'auth_unavailable')(value) && !value.message.includes('detail') && !value.cause);
   }
+});
+
+test('legacy account audit begins on the first committed event and totals survive successful sign-in', async () => {
+  const { auth, store, now, advance } = harness();
+  assert.equal(Object.hasOwn(await store.read(), 'audit'), false);
+  await assert.rejects(login(auth, 'wrong first password'), error(401, 'invalid_credentials'));
+  const start = now();
+  advance(10);
+  await assert.rejects(login(auth, PASSWORD, 'wrong-identifier'), error(401, 'invalid_credentials'));
+  const lastFailedAt = now();
+  advance(10);
+  const session = await login(auth);
+  const logs = await auth.logs(session.token);
+  assert.equal(logs.startedAt, start);
+  assert.equal(logs.totalFailedLogins, 2);
+  assert.equal(logs.consecutiveFailedLogins, 0);
+  assert.equal(logs.lastFailedAt, lastFailedAt);
+  assert.deepEqual(logs.events.map(event => event.kind), ['login_succeeded', 'login_failed', 'login_failed']);
+  logs.events[0].kind = 'modified';
+  assert.equal((await auth.logs(session.token)).events[0].kind, 'login_succeeded');
+});
+
+test('rejected lock requests do not count as credential failures and lock expiry retains total', async () => {
+  const { auth, store, advance } = harness();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await assert.rejects(login(auth, 'incorrect password'), attempt < 4 ? error(401, 'invalid_credentials') : error(429, 'account_locked'));
+  }
+  const locked = await store.read();
+  await assert.rejects(login(auth, PASSWORD), error(429, 'account_locked'));
+  await assert.rejects(login(auth, 'incorrect password'), error(429, 'account_locked'));
+  assert.deepEqual(await store.read(), locked);
+  advance(LIFETIME);
+  const session = await login(auth);
+  assert.equal((await auth.logs(session.token)).totalFailedLogins, 5);
+  assert.equal((await auth.logs(session.token)).consecutiveFailedLogins, 0);
+});
+
+test('audit history retains only the latest100 events without losing failure totals or exposing credentials', async () => {
+  const { auth, store, advance } = harness();
+  await assert.rejects(login(auth, 'incorrect password'), error(401, 'invalid_credentials'));
+  const session = await login(auth);
+  for (let index = 0; index < 105; index++) {
+    advance(1);
+    assert.equal(await auth.recordControl(session.token, {
+      action: index % 2 ? 'shutdown' : 'reopen', outcome: 'requested',
+      resolution: index % 2 ? null : 'remediated',
+    }), true);
+  }
+  const logs = await auth.logs(session.token);
+  assert.equal(logs.events.length, 100);
+  assert.equal(new Set(logs.events.map(event => event.id)).size, 100);
+  assert.equal(logs.totalFailedLogins, 1);
+  assert.equal(logs.events.filter(event => event.kind === 'login_failed').length, 0);
+  assert.ok(logs.events[0].at > logs.events[99].at);
+  const persisted = await store.read();
+  assert.ok(Buffer.byteLength(JSON.stringify(persisted)) < 32 * 1024);
+  const serialized = JSON.stringify(logs);
+  for (const secret of [PASSWORD, IDENTIFIER, session.token, persisted.account.password.hash,
+    persisted.account.identifierHash, persisted.sessions[0].hash]) assert.ok(!serialized.includes(secret));
+  assert.ok(logs.events.every(event => Object.keys(event).sort().join(',') === 'at,id,kind,resolution'));
+});
+
+test('audit reads and control event writes require a current session; anonymous logout never appends', async () => {
+  const { auth, store, now, advance } = harness();
+  const legacyToken = randomBytes(32).toString('base64url');
+  store.state.sessions = [{ hash: createHash('sha256').update(legacyToken).digest('base64url'), createdAt: now(), expiresAt: now() + LIFETIME }];
+  assert.deepEqual(await auth.logs(legacyToken), { startedAt: null, totalFailedLogins: 0,
+    consecutiveFailedLogins: 0, lastFailedAt: null, events: [] });
+  assert.equal(await auth.logs(null), null);
+  assert.equal(await auth.recordControl(null, { action: 'shutdown', outcome: 'requested', resolution: null }), null);
+  await auth.logout('malformed');
+  assert.equal(Object.hasOwn(await store.read(), 'audit'), false);
+  assert.equal(await auth.recordControl(legacyToken, { action: 'shutdown', outcome: 'requested', resolution: null }), true);
+  await auth.logout(legacyToken);
+  const loggedOut = await store.read();
+  assert.deepEqual(loggedOut.audit.events.map(event => event.kind), ['shutdown_requested', 'logout']);
+  await auth.logout(legacyToken);
+  assert.deepEqual((await store.read()).audit, loggedOut.audit);
+  assert.equal(await auth.logs(legacyToken), null);
+  advance(LIFETIME);
+  assert.equal(await auth.recordControl(legacyToken, { action: 'reopen', outcome: 'succeeded', resolution: 'false-positive' }), null);
+  assert.deepEqual((await store.read()).audit, loggedOut.audit);
+});
+
+test('unexpected audit fields, kinds, resolutions and control metadata fail closed', async () => {
+  const { auth, store } = harness();
+  const session = await login(auth);
+  const good = await store.read();
+  for (const change of [
+    state => { state.audit.password = 'forbidden'; },
+    state => { state.audit.events[0].kind = 'provider raw message'; },
+    state => { state.audit.events[0].resolution = 'remediated'; },
+    state => { state.audit.totalFailedLogins = -1; },
+    state => { state.audit.events[0].id = 'not-a-uuid'; },
+    state => { state.audit.events = [...state.audit.events, state.audit.events[0]]; },
+  ]) {
+    const bad = structuredClone(good); change(bad); store.replace(bad);
+    await assert.rejects(auth.logs(session.token), error(503, 'auth_unavailable'));
+  }
+  store.replace(good);
+  for (const input of [{ action: 'shutdown', outcome: 'requested', resolution: null, password: 'forbidden' },
+    { action: 'shutdown', outcome: 'requested', resolution: 'false-positive' },
+    { action: 'reopen', outcome: 'raw provider diagnostic', resolution: null }]) {
+    await assert.rejects(auth.recordControl(session.token, input), error(503, 'auth_unavailable'));
+  }
+  assert.deepEqual(await store.read(), good);
+});
+
+test('expired and reset sessions cannot read logs or append control events', async () => {
+  const { auth, store, advance } = harness();
+  const issued = await login(auth);
+  const before = await store.read();
+  advance(LIFETIME);
+  assert.equal(await auth.logs(issued.token), null);
+  assert.equal(await auth.recordControl(issued.token, { action: 'shutdown', outcome: 'requested', resolution: null }), null);
+  assert.deepEqual((await store.read()).audit, before.audit);
+  store.replace({ ...before, account: { ...before.account, revision: randomUUID() }, sessions: [] });
+  assert.equal(await auth.logs(issued.token), null);
 });

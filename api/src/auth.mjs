@@ -1,4 +1,4 @@
-import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 
 const deriveKey = promisify(scrypt);
@@ -7,6 +7,9 @@ const LOCK_LIFETIME = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
 const MAX_ACTIVE_KDFS = 4;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AUDIT_KINDS = new Set(['login_failed', 'login_succeeded', 'account_locked', 'logout',
+  'shutdown_requested', 'shutdown_succeeded', 'shutdown_unconfirmed', 'shutdown_rejected',
+  'reopen_requested', 'reopen_succeeded', 'reopen_unconfirmed', 'reopen_rejected']);
 
 export class AuthError extends Error {
   constructor(status, code) {
@@ -26,6 +29,34 @@ function record(value, keys) {
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 function timestamp(value) { return Number.isSafeInteger(value) && value >= 0; }
+function validateAudit(audit) {
+  if (!record(audit, ['startedAt', 'totalFailedLogins', 'lastFailedAt', 'events']) ||
+      !timestamp(audit.startedAt) || !timestamp(audit.totalFailedLogins) ||
+      !(audit.lastFailedAt === null || timestamp(audit.lastFailedAt)) ||
+      (audit.totalFailedLogins === 0) !== (audit.lastFailedAt === null) ||
+      !Array.isArray(audit.events) || audit.events.length > 100) unavailable();
+  const ids = new Set();
+  let retainedFailures = 0;
+  for (const event of audit.events) {
+    if (!record(event, ['id', 'at', 'kind', 'resolution']) || typeof event.id !== 'string' ||
+        !UUID.test(event.id) || ids.has(event.id) || !timestamp(event.at) || !AUDIT_KINDS.has(event.kind) ||
+        !(event.resolution === null || event.kind.startsWith('reopen_') &&
+          ['false-positive', 'remediated'].includes(event.resolution))) unavailable();
+    ids.add(event.id);
+    if (event.kind === 'login_failed') retainedFailures++;
+  }
+  if (retainedFailures > audit.totalFailedLogins) unavailable();
+  return audit;
+}
+function appendAudit(current, at, kind, resolution = null) {
+  const prior = Object.hasOwn(current, 'audit') ? validateAudit(current.audit)
+    : { startedAt: at, totalFailedLogins: 0, lastFailedAt: null, events: [] };
+  const totalFailedLogins = prior.totalFailedLogins + (kind === 'login_failed' ? 1 : 0);
+  if (!timestamp(totalFailedLogins)) unavailable();
+  return { ...current, audit: { startedAt: prior.startedAt, totalFailedLogins,
+    lastFailedAt: kind === 'login_failed' ? at : prior.lastFailedAt,
+    events: [...prior.events, { id: randomUUID(), at, kind, resolution }].slice(-100) } };
+}
 function bytes(value, length) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) unavailable();
   const decoded = Buffer.from(value, 'base64url');
@@ -35,7 +66,9 @@ function bytes(value, length) {
 
 // Validate the complete persisted document before using any cryptographic parameters.
 function validate(state) {
-  if (!record(state, ['schemaVersion', 'account', 'security', 'sessions']) || state.schemaVersion !== 1 ||
+  const keys = state && Object.hasOwn(state, 'audit')
+    ? ['schemaVersion', 'account', 'security', 'sessions', 'audit'] : ['schemaVersion', 'account', 'security', 'sessions'];
+  if (!record(state, keys) || state.schemaVersion !== 1 ||
       !record(state.account, ['enabled', 'revision', 'identifierSalt', 'identifierHash', 'password']) ||
       typeof state.account.enabled !== 'boolean' || typeof state.account.revision !== 'string' ||
       !UUID.test(state.account.revision) ||
@@ -47,6 +80,7 @@ function validate(state) {
       state.security.failedAttempts > MAX_FAILURES || !timestamp(state.security.lockedUntil) ||
       (state.security.failedAttempts === MAX_FAILURES) !== (state.security.lockedUntil > 0) ||
       !Array.isArray(state.sessions) || state.sessions.length > 3) unavailable();
+  if (Object.hasOwn(state, 'audit')) validateAudit(state.audit);
 
   const identifierSalt = bytes(state.account.identifierSalt, 16);
   const identifierHash = bytes(state.account.identifierHash, 32);
@@ -82,6 +116,15 @@ function tokenDigest(token) {
   const decoded = Buffer.from(token, 'base64url');
   if (decoded.length !== 32 || decoded.toString('base64url') !== token) return null;
   return digest(token);
+}
+function activeSession(state, hash, stamp) {
+  if (hash === null) return null;
+  let found = null;
+  for (const session of state.sessions) {
+    if (timingSafeEqual(hash, Buffer.from(session.hash, 'base64url')) &&
+        session.createdAt <= stamp && session.expiresAt > stamp) found = session;
+  }
+  return found;
 }
 
 export function createAuthService({ store, now = () => Date.now() }) {
@@ -141,11 +184,13 @@ export function createAuthService({ store, now = () => Date.now() }) {
           if (!matches) {
             const priorFailures = current.security.lockedUntil > 0 ? 0 : current.security.failedAttempts;
             const failedAttempts = priorFailures + 1;
-            return {
-              state: {
+            let next = appendAudit({
                 ...current,
                 security: { failedAttempts, lockedUntil: failedAttempts === MAX_FAILURES ? stamp + LOCK_LIFETIME : 0 },
-              },
+              }, stamp, 'login_failed');
+            if (failedAttempts === MAX_FAILURES) next = appendAudit(next, stamp, 'account_locked');
+            return {
+              state: next,
               result: { authenticated: false, locked: failedAttempts === MAX_FAILURES },
             };
           }
@@ -153,7 +198,7 @@ export function createAuthService({ store, now = () => Date.now() }) {
           const sessions = current.sessions.filter(session => session.expiresAt > stamp);
           sessions.push({ hash, createdAt: stamp, expiresAt });
           return {
-            state: { ...current, security: { failedAttempts: 0, lockedUntil: 0 }, sessions: sessions.slice(-3) },
+            state: appendAudit({ ...current, security: { failedAttempts: 0, lockedUntil: 0 }, sessions: sessions.slice(-3) }, stamp, 'login_succeeded'),
             result: { authenticated: true, expiresAt },
           };
         });
@@ -171,13 +216,8 @@ export function createAuthService({ store, now = () => Date.now() }) {
           if (state.security.lockedUntil > stamp) fail(429, 'account_locked');
           return null;
         }
-        let found = null;
-        for (const session of state.sessions) {
-          if (timingSafeEqual(hash, Buffer.from(session.hash, 'base64url')) &&
-              session.createdAt <= stamp && session.expiresAt > stamp) {
-            found = { authenticated: true, expiresAt: session.expiresAt };
-          }
-        }
+        const active = activeSession(state, hash, stamp);
+        const found = active ? { authenticated: true, expiresAt: active.expiresAt } : null;
         if (found === null && state.security.lockedUntil > stamp) fail(429, 'account_locked');
         return found;
       });
@@ -188,9 +228,40 @@ export function createAuthService({ store, now = () => Date.now() }) {
         const hash = tokenDigest(token);
         await store.update(current => {
           validate(current);
+          const stamp = time();
+          const active = activeSession(current, hash, stamp);
           const sessions = hash === null ? current.sessions : current.sessions.filter(session =>
             !timingSafeEqual(hash, Buffer.from(session.hash, 'base64url')));
-          return { state: { ...current, sessions }, result: undefined };
+          const next = { ...current, sessions };
+          return { state: active ? appendAudit(next, stamp, 'logout') : next, result: undefined };
+        });
+      });
+    },
+
+    logs(token) {
+      return guarded(async () => {
+        const { state } = validate(await store.read());
+        if (!activeSession(state, tokenDigest(token), time())) return null;
+        const audit = state.audit;
+        return { startedAt: audit?.startedAt ?? null, totalFailedLogins: audit?.totalFailedLogins ?? 0,
+          consecutiveFailedLogins: state.security.failedAttempts, lastFailedAt: audit?.lastFailedAt ?? null,
+          events: audit ? structuredClone(audit.events).reverse() : [] };
+      });
+    },
+
+    recordControl(token, input) {
+      return guarded(async () => {
+        if (!record(input, ['action', 'outcome', 'resolution']) ||
+            !['shutdown', 'reopen'].includes(input.action) ||
+            !['requested', 'succeeded', 'unconfirmed', 'rejected'].includes(input.outcome) ||
+            !(input.resolution === null || input.action === 'reopen' &&
+              ['false-positive', 'remediated'].includes(input.resolution))) unavailable();
+        const hash = tokenDigest(token);
+        return store.update(current => {
+          validate(current);
+          const stamp = time();
+          if (!activeSession(current, hash, stamp)) return { state: current, result: null };
+          return { state: appendAudit(current, stamp, `${input.action}_${input.outcome}`, input.resolution), result: true };
         });
       });
     },

@@ -20,13 +20,19 @@ function request(operation, { origin = ALLOWED_ORIGIN, cookie = `__Host-simple_a
 function harness({ session, service } = {}) {
   const calls = [];
   const handlers = createHttpHandlers({ allowedOrigin: ALLOWED_ORIGIN,
-    authService: { login() {}, logout() {}, async session(value) {
+    authService: { login() {}, logout() {}, async recordControl(value, entry) {
+      calls.push(['audit', entry]); return value === token ? true : null;
+    }, async session(value) {
       calls.push(['auth', value]);
       return session ? session(value) : value === token ? { authenticated: true, expiresAt: Date.now() + 900000 } : null;
     } },
     controlService: service === null ? undefined : {
       async status() { calls.push(['status']); return structuredClone(result); },
-      async execute(action, body) { calls.push(['execute', action, body]); return structuredClone(result); }, ...service,
+      async execute(action, body) {
+        calls.push(['execute', action, body]);
+        return { ...structuredClone(result), control: { ...result.control, locked: action === 'shutdown', generation: 3 },
+          runtime: { state: action === 'shutdown' ? 'Stopped' : 'Running' }, etag: '"v3"' };
+      }, ...service,
     },
   });
   return { handlers, calls };

@@ -25,10 +25,47 @@ CONTAINER = "admin-auth"
 BLOB = "account.json"
 SAS_DAYS = 90
 MAX_STATE_BYTES = 32768
+AUDIT_KINDS = {"login_failed", "login_succeeded", "account_locked", "logout",
+               "shutdown_requested", "shutdown_succeeded", "shutdown_unconfirmed", "shutdown_rejected",
+               "reopen_requested", "reopen_succeeded", "reopen_unconfirmed", "reopen_rejected"}
 
 
 class SetupError(Exception):
     pass
+
+
+def preserved_audit(previous):
+    """Retain only strictly recognized log metadata during explicit recovery."""
+    audit = previous.get("audit") if isinstance(previous, dict) else None
+    def stamp(value):
+        return type(value) is int and 0 <= value <= 9007199254740991
+    if not isinstance(audit, dict) or set(audit) != {"startedAt", "totalFailedLogins", "lastFailedAt", "events"}:
+        return None
+    if (not stamp(audit["startedAt"]) or not stamp(audit["totalFailedLogins"]) or
+            not (audit["lastFailedAt"] is None or stamp(audit["lastFailedAt"])) or
+            (audit["totalFailedLogins"] == 0) != (audit["lastFailedAt"] is None) or
+            not isinstance(audit["events"], list) or len(audit["events"]) > 100):
+        return None
+    ids = set()
+    failures = 0
+    for event in audit["events"]:
+        if (not isinstance(event, dict) or set(event) != {"id", "at", "kind", "resolution"} or
+                not isinstance(event["id"], str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", event["id"]) or
+                event["id"] in ids or not stamp(event["at"]) or not isinstance(event["kind"], str) or event["kind"] not in AUDIT_KINDS or
+                not (event["resolution"] is None or event["kind"].startswith("reopen_") and event["resolution"] in ("false-positive", "remediated"))):
+            return None
+        ids.add(event["id"])
+        failures += event["kind"] == "login_failed"
+    return copy.deepcopy(audit) if failures <= audit["totalFailedLogins"] else None
+
+
+def reset_with_preserved_audit(previous, replacement):
+    """Never restore old credentials or sessions alongside valid log metadata."""
+    result = copy.deepcopy(replacement)
+    audit = preserved_audit(previous)
+    if audit is not None:
+        result["audit"] = audit
+    return result
 
 
 def b64url(data):
@@ -66,6 +103,8 @@ def revoke_state(state, disable=False):
     state = copy.deepcopy(state)
     if state.get("schemaVersion") != 1 or not isinstance(state.get("account"), dict):
         raise SetupError("Account state is not recognized. Use the explicit reset action to replace it.")
+    if "audit" in state and preserved_audit(state) is None:
+        raise SetupError("Log metadata is invalid. Use explicit reset to recover credentials without retaining invalid metadata.")
     state["account"]["revision"] = str(uuid.uuid4())
     state["security"] = {"failedAttempts": 0, "lockedUntil": 0}
     state["sessions"] = []
@@ -266,6 +305,8 @@ def main(argv=None):
             if password != confirmation:
                 raise SetupError("Passwords did not match; the account was not changed.")
             state = create_account_state(identifier, password)
+            if args.action == "reset":
+                state = reset_with_preserved_audit(existing[0], state)
             password = confirmation = identifier = None
             blob_request(url, state=state, etag=existing[1] if existing else None, create=existing is None)
             state = None
@@ -280,7 +321,7 @@ def main(argv=None):
         put_app_settings(site, subscription, url, "https://" + args.site_host)
         print("Administrator action completed: " + args.action + ". No password, verifier, storage key, session or signed URL was printed.")
         print("Storage access expires: " + expiry + ". Before that date, repeat with --action configure --apply to renew it.")
-        print("Open https://" + args.site_host + "/ . No Budget data or service controls are connected.")
+        print("Open https://" + args.site_host + "/ . This account action did not change Budget's service state.")
     except SetupError as error:
         raise SetupError("Stopped at: " + stage + ". " + str(error)) from None
 

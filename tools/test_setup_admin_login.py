@@ -15,6 +15,38 @@ SPEC.loader.exec_module(setup)
 
 
 class PrivateSetupTests(unittest.TestCase):
+    def audit_fixture(self):
+        return {"startedAt": 1000, "totalFailedLogins": 1, "lastFailedAt": 1000,
+                "events": [{"id": "11111111-1111-4111-8111-111111111111", "at": 1000,
+                            "kind": "login_failed", "resolution": None}]}
+
+    def test_recovery_preserves_only_safe_log_metadata_and_never_old_credentials_or_sessions(self):
+        previous = setup.create_account_state("old-admin", "synthetic-old-password-only")
+        previous["audit"] = self.audit_fixture()
+        previous["sessions"] = [{"hash": "old-session-not-to-restore"}]
+        replacement = setup.create_account_state("new-admin", "synthetic-new-password-only")
+        changed = setup.reset_with_preserved_audit(previous, replacement)
+        self.assertEqual(changed["audit"], previous["audit"])
+        self.assertEqual(changed["account"], replacement["account"])
+        self.assertEqual(changed["sessions"], [])
+        self.assertEqual(changed["security"], {"failedAttempts": 0, "lockedUntil": 0})
+        for disable in (False, True):
+            self.assertEqual(setup.revoke_state(previous, disable=disable)["audit"], previous["audit"])
+        changed["audit"]["events"].clear()
+        self.assertEqual(len(previous["audit"]["events"]), 1)
+
+    def test_invalid_log_metadata_is_not_restored_by_explicit_reset(self):
+        for change in [lambda audit: audit.update(password="forbidden"),
+                       lambda audit: audit.update(totalFailedLogins=True),
+                       lambda audit: audit["events"][0].update(kind="unrecognized"),
+                       lambda audit: audit["events"][0].update(resolution="remediated")]:
+            previous = {"schemaVersion": 1, "account": {}, "audit": self.audit_fixture()}
+            change(previous["audit"])
+            replacement = {"schemaVersion": 1, "account": {"new": True}, "security": {}, "sessions": []}
+            self.assertNotIn("audit", setup.reset_with_preserved_audit(previous, replacement))
+            with self.assertRaises(setup.SetupError):
+                setup.revoke_state(previous)
+
     def test_plan_never_calls_azure_or_prompts(self):
         output = io.StringIO()
         with patch.object(setup, "azure", side_effect=AssertionError("Azure must not run")), patch.object(setup.getpass, "getpass", side_effect=AssertionError("No prompt")), contextlib.redirect_stdout(output):
@@ -25,6 +57,7 @@ class PrivateSetupTests(unittest.TestCase):
     def test_cross_language_verifier_and_revocation(self):
         # Deliberately synthetic fixture. No actual administrator record is used.
         state = setup.create_account_state("  TEST-ADMIN  ", "synthetic-test-password-only")
+        state["audit"] = self.audit_fixture()
         self.assertNotIn("test-admin", json.dumps(state))
         self.assertNotIn("synthetic-test-password-only", json.dumps(state))
         script = """
@@ -33,6 +66,8 @@ let state=JSON.parse(await new Promise(resolve=>{let text='';process.stdin.on('d
 const service=createAuthService({store:{read:async()=>structuredClone(state),update:async mutation=>{const result=mutation(structuredClone(state));state=result.state;return result.result;}}});
 const login=await service.login({identifier:'test-admin',password:'synthetic-test-password-only'});
 if(!(await service.session(login.token))?.authenticated)throw Error('Cross-language verifier failed');
+const logs=await service.logs(login.token);
+if(logs.totalFailedLogins!==1||logs.startedAt!==1000||logs.events[0].kind!=='login_succeeded')throw Error('Cross-language audit preservation failed');
 await service.logout(login.token);
 if(await service.session(login.token))throw Error('Revocation failed');
 console.log('Interoperability passed');

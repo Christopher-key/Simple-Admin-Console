@@ -2,6 +2,29 @@ export const ALLOWED_ORIGIN = 'https://happy-water-081843810.4.azurestaticapps.n
 const COOKIE = '__Host-simple_admin_session';
 const BODY_LIMIT = 4 * 1024;
 const SESSION_SECONDS = 900;
+const AUDIT_KINDS = new Set(['login_failed', 'login_succeeded', 'account_locked', 'logout',
+  'shutdown_requested', 'shutdown_succeeded', 'shutdown_unconfirmed', 'shutdown_rejected',
+  'reopen_requested', 'reopen_succeeded', 'reopen_unconfirmed', 'reopen_rejected']);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function auditProjection(value) {
+  const stamp = at => Number.isSafeInteger(at) && at >= 0;
+  if (!value || !(value.startedAt === null || stamp(value.startedAt)) ||
+      !Number.isSafeInteger(value.totalFailedLogins) || value.totalFailedLogins < 0 ||
+      !Number.isInteger(value.consecutiveFailedLogins) || value.consecutiveFailedLogins < 0 || value.consecutiveFailedLogins > 5 ||
+      !(value.lastFailedAt === null || stamp(value.lastFailedAt)) || !Array.isArray(value.events) || value.events.length > 100) {
+    throw new RequestError(503, 'audit_unavailable');
+  }
+  const events = value.events.map(event => {
+    if (!event || typeof event.id !== 'string' || !UUID.test(event.id) || !stamp(event.at) ||
+        !AUDIT_KINDS.has(event.kind) || ![null, 'false-positive', 'remediated'].includes(event.resolution)) {
+      throw new RequestError(503, 'audit_unavailable');
+    }
+    return { id: event.id, at: event.at, kind: event.kind, resolution: event.resolution };
+  });
+  return { startedAt: value.startedAt, totalFailedLogins: value.totalFailedLogins,
+    consecutiveFailedLogins: value.consecutiveFailedLogins, lastFailedAt: value.lastFailedAt, events };
+}
 
 class RequestError extends Error {
   constructor(status, code = 'invalid_request') {
@@ -118,7 +141,8 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
   async function controlOperation(request, action) {
     // Recheck the durable session on every status/action request. Client UI
     // state and possession of a control version never grant authority.
-    const session = await authService.session(readToken(request));
+    const token = readToken(request);
+    const session = await authService.session(token);
     if (!session) return response(401, { authenticated: false }, clearCookie());
     if (session.authenticated !== true || !Number.isSafeInteger(session.expiresAt) ||
         session.expiresAt <= Date.now()) throw new Error('Invalid authentication result.');
@@ -137,6 +161,14 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
           action === 'reopen' && !['false-positive', 'remediated'].includes(body.resolution)) {
         throw new RequestError(400);
       }
+      // Persist intent before changing availability. A receipt that cannot be
+      // saved afterward must be reported as uncertain, never safely retryable.
+      try {
+        if (typeof authService.recordControl !== 'function') throw new Error('Audit unavailable.');
+        const recorded = await authService.recordControl(token, { action, outcome: 'requested', resolution: body.resolution ?? null });
+        if (recorded === null) return response(401, { authenticated: false }, clearCookie());
+        if (recorded !== true) throw new Error('Audit unavailable.');
+      } catch { throw new RequestError(503, 'audit_unavailable'); }
     }
     try {
       const result = action ? await controlService.execute(action, body) : await controlService.status();
@@ -151,6 +183,18 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
           typeof result.etag !== 'string' || !/^"[\x21\x23-\x7e]{1,200}"$/.test(result.etag)) {
         throw new Error('Invalid control result.');
       }
+      if (action && (control.locked !== (action === 'shutdown') ||
+          result.runtime.state !== (action === 'shutdown' ? 'Stopped' : 'Running') ||
+          control.generation < body.expectedGeneration || action === 'reopen' && control.generation === body.expectedGeneration)) {
+        throw new Error('Unverified control result.');
+      }
+      if (action) {
+        try {
+          if (await authService.recordControl(token, { action, outcome: 'succeeded', resolution: body.resolution ?? null }) !== true) {
+            throw new Error('Audit unavailable.');
+          }
+        } catch { throw new RequestError(503, 'audit_unavailable'); }
+      }
       // Explicit projection prevents private incident/replay state or provider
       // diagnostics from accidentally entering a browser response.
       return response(200, {
@@ -159,6 +203,13 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
         runtime: { state: result.runtime.state }, etag: result.etag,
       });
     } catch (error) {
+      if (error instanceof RequestError && error.code === 'audit_unavailable') throw error;
+      if (action) {
+        try {
+          await authService.recordControl(token, { action, outcome: error?.status === 409 ? 'rejected' : 'unconfirmed',
+            resolution: body.resolution ?? null });
+        } catch { /* The intent remains durable; preserve the uncertain action result. */ }
+      }
       const codes = {
         control_not_configured: 503, control_unavailable: 503, stale_control: 409,
         invalid_transition: 409, invalid_resolution: 409, stop_unconfirmed: 503,
@@ -170,6 +221,12 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
     }
   }
   return Object.freeze({
+    logs: handler('GET', async request => {
+      if (typeof authService.logs !== 'function') throw new RequestError(503, 'audit_unavailable');
+      const result = await authService.logs(readToken(request));
+      if (result === null) return response(401, { authenticated: false }, clearCookie());
+      return response(200, auditProjection(result));
+    }),
     budgetStatus: handler('GET', request => controlOperation(request)),
     shutdown: handler('POST', request => controlOperation(request, 'shutdown')),
     reopen: handler('POST', request => controlOperation(request, 'reopen')),

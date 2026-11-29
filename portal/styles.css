@@ -112,6 +112,17 @@ input:disabled { color: #62736e; background: #f3f6f2; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 
+.console-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
+.console-nav .control-button { flex: 1; }
+.console-nav [aria-pressed="true"] { background: #e0ebe2; border-color: #17614f; color: #164d3d; }
+.log-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0; }
+.log-summary > div { padding: 12px; border: 1px solid #e4d6c0; border-radius: 9px; background: #fffaf1; }
+.log-stat-label { display: block; color: #755a35; font-size: 11px; }
+.log-summary strong { display: block; font-size: 30px; color: #89492d; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.log-events { list-style: none; padding: 0; margin: 12px 0 0; max-height: 420px; overflow-y: auto; }
+.log-events li { display: grid; gap: 3px; padding: 11px 0; border-bottom: 1px solid #dce5d9; font-size: 12px; }
+.log-events time { color: var(--muted); font-size: 10px; }
+
 .service-card { margin-top: 20px; padding-top: 20px; border-top: 1px solid #d9e5d7; }
 .service-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .service-heading h3 { margin: 0; font-size: 19px; letter-spacing: -.4px; }

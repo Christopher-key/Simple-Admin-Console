@@ -74,6 +74,10 @@
 
           <div class="session-panel" id="session-panel" hidden>
             <p id="session-description">Your administrator session is active.</p>
+            <nav class="console-nav" id="console-nav" aria-label="Administrator screens" hidden>
+              <button class="control-button secondary-button" id="controls-tab" type="button" aria-pressed="true" aria-controls="budget-controls">Service controls</button>
+              <button class="control-button secondary-button" id="logs-tab" type="button" aria-pressed="false" aria-controls="logs-screen">Logs</button>
+            </nav>
             <section class="service-card" id="budget-controls" aria-labelledby="budget-title" hidden>
               <div class="service-heading"><h3 id="budget-title">Simple Budget</h3><span class="service-status" id="budget-status" data-state="checking" role="status" aria-live="polite"><span aria-hidden="true"></span><span id="budget-status-label">Checking service</span></span></div>
               <p class="service-description" id="budget-detail">Loading the current service state.</p>
@@ -96,6 +100,20 @@
                 </div>
               </section>
               <p class="feedback" id="budget-feedback" role="status" aria-live="polite" hidden></p>
+            </section>
+            <section class="service-card" id="logs-screen" aria-labelledby="logs-title" hidden>
+              <h3 id="logs-title">Administrator logs</h3>
+              <div class="log-summary">
+                <div><span class="log-stat-label">Recorded failed sign-ins</span><strong id="failed-login-total">—</strong></div>
+                <div><span class="log-stat-label">Current consecutive failures</span><strong id="failed-login-streak">—</strong></div>
+              </div>
+              <p class="service-note" id="logs-tracking">Open this screen to load the recorded history.</p>
+              <p class="service-note" id="logs-last-failed"></p>
+              <button class="text-button" id="logs-refresh" type="button">Refresh logs</button>
+              <h4>Recent activity</h4>
+              <p class="service-note">Latest 100 events. Earlier sign-in history was not retained. Counts include checked credentials; requests blocked by a temporary lock are excluded.</p>
+              <ol class="log-events" id="log-events" aria-label="Recent administrator activity"></ol>
+              <p class="feedback" id="logs-feedback" role="status" aria-live="polite" hidden></p>
             </section>
             <button class="submit-button" id="sign-out-button" type="button">Sign out</button>
           </div>

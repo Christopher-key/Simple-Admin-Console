@@ -14,6 +14,7 @@ class VerificationTests(unittest.TestCase):
         with patch.object(module.probe, "send", return_value=(401, HEADERS, b'{"authenticated":false}')) as send:
             self.assertIn("anonymous requests denied", module.verify())
         self.assertEqual(send.call_args_list, [
+            unittest.mock.call("/api/console/logs", body=None),
             unittest.mock.call("/api/console/budget", body=None),
             unittest.mock.call("/api/console/budget/shutdown", body=b"{}"),
             unittest.mock.call("/api/console/budget/reopen", body=b"{}"),

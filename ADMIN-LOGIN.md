@@ -170,3 +170,8 @@ API requests use `strict-origin` to send only the public site origin. Page
 navigation keeps `no-referrer`; same-origin mode, cookie scope, redirect blocking
 and the server's exact-origin check remain enforced. The browser dependency is
 used only for verification and is excluded from the deployed website and API.
+
+The signed-in [Logs screen](ADMIN-LOGS.md) retains a failed-sign-in total from
+tracking start and the latest 100 events. It upgrades existing account records
+automatically and requires no additional Azure setup. Use the current private
+recovery script to preserve valid log metadata when resetting credentials.

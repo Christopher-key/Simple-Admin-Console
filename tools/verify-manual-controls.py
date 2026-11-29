@@ -12,7 +12,8 @@ spec.loader.exec_module(probe)
 
 
 def verify():
-    for path, body in [("/api/console/budget", None),
+    for path, body in [("/api/console/logs", None),
+                       ("/api/console/budget", None),
                        ("/api/console/budget/shutdown", b"{}"),
                        ("/api/console/budget/reopen", b"{}")]:
         # Deliberately no cookie, user ID or password. Authentication must run
@@ -31,7 +32,7 @@ def verify():
         if status == 503 and data in ({"error": "auth_unavailable"}, {"error": "auth_not_configured"}):
             continue
         raise ValueError("Manual control route did not confirm anonymous denial (HTTP " + str(status) + ")")
-    return "Manual Budget routes verified: anonymous requests denied. Live controls require private Azure configuration."
+    return "Manual Budget and administrator log routes verified: anonymous requests denied. Live controls require private Azure configuration."
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ jobs:
           install -d .azure-managed-api/src
           install -m 0644 api/host.json api/package.json api/package-lock.json .azure-managed-api/
           install -m 0644 api/src/*.mjs api/src/*.cjs .azure-managed-api/src/
-          for endpoint in login session logout budgetStatus shutdown reopen; do
+          for endpoint in login session logout budgetStatus shutdown reopen logs; do
             python3 -m json.tool "api/$endpoint/function.json" > /dev/null
             install -d ".azure-managed-api/$endpoint"
             install -m 0644 "api/$endpoint/function.json" ".azure-managed-api/$endpoint/"

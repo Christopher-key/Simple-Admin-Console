@@ -29,6 +29,25 @@ const budgetResolution = document.querySelector("#budget-resolution");
 const budgetConfirm = document.querySelector("#budget-confirm");
 const budgetCancel = document.querySelector("#budget-cancel");
 const budgetFeedback = document.querySelector("#budget-feedback");
+const consoleNav = document.querySelector("#console-nav");
+const controlsTab = document.querySelector("#controls-tab");
+const logsTab = document.querySelector("#logs-tab");
+const logsScreen = document.querySelector("#logs-screen");
+const logsRefresh = document.querySelector("#logs-refresh");
+const failedLoginTotal = document.querySelector("#failed-login-total");
+const failedLoginStreak = document.querySelector("#failed-login-streak");
+const logsTracking = document.querySelector("#logs-tracking");
+const logsLastFailed = document.querySelector("#logs-last-failed");
+const logEvents = document.querySelector("#log-events");
+const logsFeedback = document.querySelector("#logs-feedback");
+
+const EVENT_LABELS = Object.freeze({
+  login_failed: "Sign-in failed", login_succeeded: "Signed in", account_locked: "Temporary sign-in lock started",
+  logout: "Signed out", shutdown_requested: "Shutdown requested", shutdown_succeeded: "Shutdown verified",
+  shutdown_unconfirmed: "Shutdown result unconfirmed", shutdown_rejected: "Shutdown rejected",
+  reopen_requested: "Reopening requested", reopen_succeeded: "Reopening verified",
+  reopen_unconfirmed: "Reopening result unconfirmed", reopen_rejected: "Reopening rejected"
+});
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const SESSION_LIFETIME_MS = 15 * 60_000;
@@ -49,6 +68,8 @@ let settledAvailability = "unavailable";
 let budgetState = null;
 let budgetAction = null;
 let budgetRefreshRequested = false;
+let selectedView = "controls";
+let logsRefreshRequested = false;
 
 function hidePassword() {
   password.type = "password";
@@ -102,6 +123,12 @@ function render() {
     accessDescription.textContent = "Sign in with your administrator account.";
   }
   renderBudget();
+  renderLogs();
+  consoleNav.hidden = !authenticated;
+  controlsTab.disabled = busy || !authenticated;
+  logsTab.disabled = busy || !authenticated;
+  controlsTab.setAttribute("aria-pressed", String(selectedView === "controls"));
+  logsTab.setAttribute("aria-pressed", String(selectedView === "logs"));
 }
 
 function clearExpiry() {
@@ -112,6 +139,8 @@ function clearExpiry() {
 function clearSession() {
   authenticated = false;
   clearBudget();
+  clearLogs();
+  selectedView = "controls";
   clearExpiry();
 }
 
@@ -122,6 +151,7 @@ function invalidateRequest() {
   pending = null;
   revalidateRequested = false;
   budgetRefreshRequested = false;
+  logsRefreshRequested = false;
 }
 
 // Only a fresh, valid server response can establish the signed-in view.
@@ -136,7 +166,8 @@ function acceptSession(data) {
   clearExpiry();
   authenticated = true;
   signOutUnconfirmed = false;
-  budgetRefreshRequested = true;
+  budgetRefreshRequested = selectedView === "controls";
+  logsRefreshRequested = selectedView === "logs";
   form.reset();
   hidePassword();
   // A slow client clock must never extend the local view beyond 15 minutes.
@@ -157,7 +188,8 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
   requestController = controller;
   pending = kind;
   const isControlRequest = kind.startsWith("budget-");
-  if (!isControlRequest) availability("checking");
+  const updatesAvailability = !isControlRequest && kind !== "logs";
+  if (updatesAvailability) availability("checking");
   render();
   const timeout = window.setTimeout(() => controller.abort(), isControlRequest ? 45_000 : REQUEST_TIMEOUT_MS);
 
@@ -185,13 +217,13 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
     }
     if (controller.signal.aborted) throw new Error("Request aborted");
     if (generation === requestGeneration && pageActive) {
-      if (!isControlRequest) availability(statusIsAvailable(response.status, data) ? "available"
+      if (updatesAvailability) availability(statusIsAvailable(response.status, data) ? "available"
         : response.status === 429 ? "locked" : "unavailable");
       handleResponse(response.status, data);
     }
   } catch {
     if (generation === requestGeneration && pageActive) {
-      if (!isControlRequest) availability("unavailable");
+      if (updatesAvailability) availability("unavailable");
       handleFailure();
     }
   } finally {
@@ -203,6 +235,9 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
       if (revalidateRequested) {
         revalidateRequested = false;
         checkSession();
+      } else if (logsRefreshRequested && authenticated) {
+        logsRefreshRequested = false;
+        loadLogs();
       } else if (budgetRefreshRequested && authenticated) {
         budgetRefreshRequested = false;
         loadBudgetStatus();
@@ -245,6 +280,7 @@ function checkSession() {
 
   authenticated = false;
   clearBudget();
+  clearLogs();
   notice("Checking your session…");
   request("session", "/api/console/session", "GET", undefined, (status, data) => {
     if (status === 200 && !signOutUnconfirmed && acceptSession(data)) {
@@ -272,6 +308,99 @@ function checkSession() {
   });
 }
 
+function logsNotice(message = "", isError = false) {
+  logsFeedback.textContent = message;
+  logsFeedback.hidden = message === "";
+  logsFeedback.dataset.tone = isError ? "error" : "status";
+}
+
+function clearLogs() {
+  logsRefreshRequested = false;
+  failedLoginTotal.textContent = "—";
+  failedLoginStreak.textContent = "—";
+  logsTracking.textContent = "Open this screen to load the recorded history.";
+  logsLastFailed.textContent = "";
+  logEvents.replaceChildren();
+  logsNotice();
+}
+
+function renderLogs() {
+  logsScreen.hidden = !authenticated || selectedView !== "logs";
+  logsScreen.setAttribute("aria-busy", String(pending === "logs"));
+  logsRefresh.disabled = pending !== null || !authenticated;
+}
+
+function validLogs(data) {
+  const stamp = value => Number.isSafeInteger(value) && value >= 0 && Number.isFinite(new Date(value).getTime());
+  return data && typeof data === "object"
+    && (data.startedAt === null || stamp(data.startedAt))
+    && Number.isSafeInteger(data.totalFailedLogins) && data.totalFailedLogins >= 0
+    && Number.isInteger(data.consecutiveFailedLogins) && data.consecutiveFailedLogins >= 0 && data.consecutiveFailedLogins <= 5
+    && (data.lastFailedAt === null || stamp(data.lastFailedAt))
+    && Array.isArray(data.events) && data.events.length <= 100
+    && new Set(data.events.map(event => event?.id)).size === data.events.length
+    && data.events.every(event => event && typeof event === "object"
+      && typeof event.id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(event.id)
+      && stamp(event.at) && typeof event.kind === "string" && Object.hasOwn(EVENT_LABELS, event.kind)
+      && [null, "false-positive", "remediated"].includes(event.resolution));
+}
+
+function displayLogs(data) {
+  failedLoginTotal.textContent = data.totalFailedLogins.toLocaleString();
+  failedLoginStreak.textContent = String(data.consecutiveFailedLogins);
+  logsTracking.textContent = data.startedAt === null
+    ? "Tracking begins with the next recorded sign-in or service action."
+    : "Tracking began " + new Date(data.startedAt).toLocaleString() + ". Counts continue after a successful sign-in.";
+  logsLastFailed.textContent = data.lastFailedAt === null
+    ? "No failed sign-ins recorded during this tracking period."
+    : "Last failed sign-in: " + new Date(data.lastFailedAt).toLocaleString() + ".";
+  const fragment = document.createDocumentFragment();
+  for (const event of data.events) {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = EVENT_LABELS[event.kind] + (event.resolution === "false-positive" ? " · False positive"
+      : event.resolution === "remediated" ? " · Issue resolved" : "");
+    const time = document.createElement("time");
+    time.dateTime = new Date(event.at).toISOString();
+    time.textContent = new Date(event.at).toLocaleString();
+    item.append(label, time);
+    fragment.append(item);
+  }
+  logEvents.replaceChildren(fragment);
+  logsNotice(data.events.length === 0 ? "No recent activity has been recorded yet." : "");
+}
+
+function loadLogs() {
+  if (!authenticated || selectedView !== "logs" || pending !== null || !pageActive) return;
+  clearLogs();
+  logsNotice("Loading administrator logs…");
+  request("logs", "/api/console/logs", "GET", undefined, (status, data) => {
+    if (status === 200 && validLogs(data)) {
+      displayLogs(data);
+    } else if (status === 401) {
+      clearSession();
+      notice("Your session has ended. Sign in again.");
+    } else {
+      logsNotice("Administrator logs could not be loaded. Refresh logs to try again.", true);
+    }
+  }, () => logsNotice("Administrator logs could not be loaded. Refresh logs to try again.", true));
+}
+
+function selectView(view) {
+  if (!authenticated || pending !== null || !pageActive || selectedView === view) return;
+  selectedView = view;
+  budgetAction = null;
+  budgetResolution.value = "";
+  clearLogs();
+  render();
+  if (view === "logs") loadLogs();
+  else loadBudgetStatus();
+}
+
+controlsTab.addEventListener("click", () => selectView("controls"));
+logsTab.addEventListener("click", () => selectView("logs"));
+logsRefresh.addEventListener("click", loadLogs);
+
 function budgetNotice(message = "", isError = false) {
   budgetFeedback.textContent = message;
   budgetFeedback.hidden = message === "";
@@ -287,7 +416,7 @@ function clearBudget() {
 }
 
 function renderBudget() {
-  budgetControls.hidden = !authenticated;
+  budgetControls.hidden = !authenticated || selectedView !== "controls";
   const busy = pending !== null;
   budgetControls.setAttribute("aria-busy", String(busy));
   budgetRefresh.disabled = busy || !authenticated;

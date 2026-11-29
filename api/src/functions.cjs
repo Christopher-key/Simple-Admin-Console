@@ -1,5 +1,5 @@
 const BODY_LIMIT = 4 * 1024;
-const OPERATIONS = ['login', 'session', 'logout', 'budgetStatus', 'shutdown', 'reopen'];
+const OPERATIONS = ['login', 'session', 'logout', 'budgetStatus', 'shutdown', 'reopen', 'logs'];
 
 class InvalidRequest extends Error {
   constructor(status = 400) {

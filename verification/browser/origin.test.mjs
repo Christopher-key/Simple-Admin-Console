@@ -25,6 +25,11 @@ let redirectLogout = false;
 let staleNextAction = false;
 let abortNextAction = false;
 let controlReads = 0;
+let logsReads = 0;
+let logsUnavailable = false;
+let logsSnapshot = { startedAt: Date.now() - 60000, totalFailedLogins: 3, consecutiveFailedLogins: 2,
+  lastFailedAt: Date.now() - 10000,
+  events: [{ id: '11111111-1111-4111-8111-111111111111', at: Date.now() - 10000, kind: 'login_failed', resolution: null }] };
 const controlActions = [];
 let controlState = { control: { locked: false, generation: 1, updatedAt: new Date().toISOString(), reason: 'initialization', review: 'none' }, runtime: { state: 'Running' }, etag: '"control-1"' };
 const handlers = functions.createLegacyAdapter(createHttpHandlers({
@@ -33,6 +38,13 @@ const handlers = functions.createLegacyAdapter(createHttpHandlers({
     async login() { loginCalls++; active = true; expiresAt = Date.now() + 900000; return { token, expiresAt }; },
     async session(value) { return active && value === token && expiresAt > Date.now() ? { authenticated: true, expiresAt } : null; },
     async logout() { logoutCalls++; active = false; },
+    async logs(value) {
+      logsReads++;
+      if (!active || value !== token || expiresAt <= Date.now()) return null;
+      if (logsUnavailable) throw { status: 503, code: 'auth_unavailable' };
+      return structuredClone(logsSnapshot);
+    },
+    async recordControl(value) { return active && value === token && expiresAt > Date.now() ? true : null; },
   },
   controlService: {
     async status() { controlReads++; return structuredClone(controlState); },
@@ -65,6 +77,7 @@ for (const operation of ['login', 'session', 'logout']) {
 routes.set('/api/console/budget', 'budgetStatus');
 routes.set('/api/console/budget/shutdown', 'shutdown');
 routes.set('/api/console/budget/reopen', 'reopen');
+routes.set('/api/console/logs', 'logs');
 
 const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
 try {
@@ -154,6 +167,9 @@ try {
   assert.equal(await page.locator('#budget-controls').isVisible(), false);
   assert.equal(controlReads, 0);
   assert.equal(controlActions.length, 0);
+  assert.equal(await page.locator('#console-nav').isVisible(), false);
+  assert.equal(await page.locator('#logs-screen').isVisible(), false);
+  assert.equal(logsReads, 0);
 
   await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
   await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
@@ -165,6 +181,36 @@ try {
   assert.equal(await page.locator('#budget-status').getAttribute('data-state'), 'open');
   assert.ok(controlReads >= 1);
   assert.equal(controlActions.length, 0);
+
+  // Logs are a protected separate screen; reads are user-requested and totals
+  // are server-reported metadata, never browser-stored credentials or records.
+  assert.equal(logsReads, 0);
+  await page.getByRole('button', { name: 'Logs', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#failed-login-total').textContent === '3');
+  assert.equal(logsReads, 1);
+  assert.equal(await page.locator('#budget-controls').isVisible(), false);
+  assert.equal(await page.locator('#logs-screen').isVisible(), true);
+  assert.equal(await page.locator('#failed-login-streak').textContent(), '2');
+  assert.equal(await page.locator('#log-events li').count(), 1);
+  assert.ok((await page.locator('#logs-tracking').textContent()).includes('Tracking began'));
+  logsSnapshot.totalFailedLogins = 5;
+  await page.getByRole('button', { name: 'Refresh logs', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#failed-login-total').textContent === '5');
+  assert.equal(logsReads, 2);
+  logsUnavailable = true;
+  await page.getByRole('button', { name: 'Refresh logs', exact: true }).click();
+  await page.getByText('Administrator logs could not be loaded. Refresh logs to try again.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#failed-login-total').textContent(), '—');
+  assert.equal(await page.locator('#log-events li').count(), 0);
+  assert.equal(await page.locator('#sign-in-status').getAttribute('data-state'), 'available');
+  logsUnavailable = false;
+  logsSnapshot = { startedAt: null, totalFailedLogins: 0, consecutiveFailedLogins: 2, lastFailedAt: null, events: [] };
+  await page.getByRole('button', { name: 'Refresh logs', exact: true }).click();
+  await page.getByText('Tracking begins with the next recorded sign-in or service action.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#failed-login-total').textContent(), '0');
+  await page.getByRole('button', { name: 'Service controls', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
+  assert.equal(await page.locator('#logs-screen').isVisible(), false);
 
   // Preparing/cancelling controls is local UI only; no mutation precedes confirmation.
   await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
@@ -241,6 +287,9 @@ try {
   assert.equal(redirectTargets, 0);
   assert.equal(logoutCalls, 0);
   assert.equal(await page.locator('#budget-controls').isVisible(), false);
+  assert.equal(await page.locator('#logs-screen').isVisible(), false);
+  assert.equal(await page.locator('#log-events li').count(), 0);
+  assert.equal(await page.locator('#failed-login-total').textContent(), '—');
   redirectLogout = false;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.getByText('You’re signed out.', { exact: true }).waitFor();
@@ -257,6 +306,20 @@ try {
   await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
   assert.equal(await page.locator('#budget-controls').isVisible(), false);
   assert.equal(controlActions.length, 4, 'Expired sessions never reach the control service.');
+
+  // Expired sessions also clear a visible Logs screen and its summary.
+  await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
+  await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Logs', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#failed-login-total').textContent === '0');
+  expiresAt = Date.now() - 1;
+  await page.getByRole('button', { name: 'Refresh logs', exact: true }).click();
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#logs-screen').isVisible(), false);
+  assert.equal(await page.locator('#failed-login-total').textContent(), '—');
+  assert.equal(await page.locator('#log-events li').count(), 0);
 
   for (const post of posts.filter(post => !post.baseline)) {
     assert.equal(post.origin, ALLOWED_ORIGIN);
