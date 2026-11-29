@@ -19,3 +19,6 @@ and the latest 100 administrator events using the existing private auth storage.
 Administrator access relocks on refresh, leaving the page or browser focus, and
 after a fixed ten minutes. The page key stays in memory; a session cookie alone
 cannot unlock the console. See [automatic relocking](ADMIN-LOGIN.md#automatic-relocking).
+
+[Automatic security-trigger preparation](SECURITY-TRIGGERS.md) starts with a
+read-only Azure source check. Automatic site-wide lockdown is not activated yet.
