@@ -30,28 +30,38 @@ def get(path):
 def verify():
     status, _, body = get("/")
     if status != 200 or b'id="sign-in-status"' not in body or b'Administrator sign-in' not in body:
-        raise ValueError("New administrator page not available")
+        raise ValueError("Public page check failed (HTTP " + str(status) + "; expected login markers missing)")
     if b'Login page preview' in body or b'No live service connection' in body:
         raise ValueError("Old preview page still available")
     status, headers, body = get("/api/admin/session")
-    if "application/json" not in headers.get("Content-Type", "").lower() or "no-store" not in headers.get("Cache-Control", "").lower():
-        raise ValueError("Expected private API response headers missing")
-    data = json.loads(body)
+    json_header = "application/json" in headers.get("Content-Type", "").lower()
+    private_header = "no-store" in headers.get("Cache-Control", "").lower()
+    safe_metadata = "HTTP " + str(status) + "; JSON header=" + str(json_header) + "; no-store=" + str(private_header)
+    if not json_header or not private_header:
+        raise ValueError("Anonymous API headers check failed (" + safe_metadata + ")")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        raise ValueError("Anonymous API returned invalid JSON (" + safe_metadata + ")") from None
     if status == 401 and data == {"authenticated": False}:
         return "Admin page and API verified. Private account service is ready for sign-in."
     if status == 429 and data in ({"error": "account_locked"}, {"error": "auth_busy"}):
         return "Admin page and API verified. Administrator sign-in is temporarily rate-limited."
     if status == 503 and data == {"error": "auth_unavailable"}:
         return "Admin page and API verified. Private account setup or storage configuration is still required."
-    raise ValueError("Unexpected anonymous API response")
+    raise ValueError("Unexpected anonymous API response (" + safe_metadata + ")")
 
 
 if __name__ == "__main__":
-    for attempt in range(12):
+    for attempt in range(24):
         try:
             print(verify())
             break
-        except (ValueError, OSError):
-            if attempt == 11:
-                raise SystemExit("Could not verify the new administrator page and API. No response body or credentials were printed.") from None
+        except (ValueError, OSError) as error:
+            # Only our fixed messages and numeric response metadata may reach logs.
+            # Provider/transport exception text can contain signed URLs or internals.
+            reason = str(error) if type(error) is ValueError else "HTTPS request failed (" + type(error).__name__ + ")"
+            if attempt == 23:
+                print("::error::Administrator deployment verification failed: " + reason)
+                raise SystemExit("No response body or credentials were printed.") from None
             time.sleep(5)
