@@ -7,6 +7,9 @@
   Changing a Git commit's author alone does not change GitHub's **pushed by**
   account. Do not place access tokens or credentials in this repository or chat.
 
+- [ ] Create password/username expriry windows.
+- [ ] 
+
 ## Recent work prepared by Codex at Christopher's request
 
 The following commits were produced during this conversation and uploaded
