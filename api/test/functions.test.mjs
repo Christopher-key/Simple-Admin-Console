@@ -74,6 +74,32 @@ test('parsed-body-only POST requests are rejected before authentication', async 
   assert.deepEqual(calls, []);
 });
 
+test('binary host payload variants preserve bytes without recreating parsed JSON', async () => {
+  const bytes = Buffer.from(JSON.stringify(CREDENTIALS));
+  for (const field of ['bufferBody', 'rawBody', 'body']) {
+    for (const value of [bytes, new Uint8Array(bytes)]) {
+      const { adapter, calls } = harness();
+      const input = request({ [field]: value });
+      if (field !== 'rawBody') delete input.rawBody;
+      assert.equal((await adapter.login({}, input)).status, 200);
+      assert.deepEqual(calls, [['login', CREDENTIALS]]);
+    }
+    const rejected = harness();
+    const oversized = request({ [field]: new Uint8Array(4097) });
+    if (field !== 'rawBody') delete oversized.rawBody;
+    assertError(await rejected.adapter.login({}, oversized), 413);
+    assert.deepEqual(rejected.calls, []);
+  }
+});
+
+test('original binary bodies take precedence over decoded text for validation', async () => {
+  for (const [body, status] of [[Buffer.from([0xff]), 400], [Buffer.alloc(4097), 413]]) {
+    const { adapter, calls } = harness();
+    assertError(await adapter.login({}, request({ body })), status);
+    assert.deepEqual(calls, []);
+  }
+});
+
 test('raw body limits count bytes before streaming and accept exactly 4 KiB', async () => {
   const json = JSON.stringify(CREDENTIALS);
   const atLimit = Buffer.from(json + ' '.repeat(4096 - Buffer.byteLength(json)));
@@ -148,7 +174,7 @@ test('explicit metadata exposes console authentication routes through the Common
     assert.equal(metadata.entryPoint, name);
     assert.equal(typeof functions[name], 'function');
     assert.deepEqual(metadata.bindings, [
-      { type: 'httpTrigger', direction: 'in', name: 'request', authLevel: 'anonymous', methods: [method], route: `console/${name}` },
+      { type: 'httpTrigger', direction: 'in', name: 'request', authLevel: 'anonymous', ...(method === 'post' ? { dataType: 'binary' } : {}), methods: [method], route: `console/${name}` },
       { type: 'http', direction: 'out', name: '$return' },
     ]);
   }

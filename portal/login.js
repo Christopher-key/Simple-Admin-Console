@@ -18,7 +18,9 @@ const statusLabel = document.querySelector("#status-label");
 const REQUEST_TIMEOUT_MS = 10_000;
 const SESSION_LIFETIME_MS = 15 * 60_000;
 const CLOCK_SKEW_ALLOWANCE_MS = 5 * 60_000;
-const UNAVAILABLE_MESSAGE = "Administrator sign-in is unavailable. Ask your console operator to complete account setup or restore the sign-in service.";
+const SETUP_MESSAGE = "Administrator account setup is incomplete. Complete the private Azure Shell setup, then refresh this page.";
+const UNAVAILABLE_MESSAGE = "Administrator sign-in is temporarily unavailable. Ask your console operator to restore the sign-in service, then try again.";
+const INVALID_SESSION_MESSAGE = "The sign-in service returned an invalid or expired session. Check your device date and time, refresh this page, and sign in again.";
 
 let authenticated = false;
 let signOutUnconfirmed = false;
@@ -149,10 +151,15 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal
     });
-    const data = await response.json();
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // Preserve the HTTP status when a platform error page is not JSON.
+    }
     if (controller.signal.aborted) throw new Error("Request aborted");
     if (generation === requestGeneration && pageActive) {
-      availability(statusIsAvailable(response.status) ? "available"
+      availability(statusIsAvailable(response.status, data) ? "available"
         : response.status === 429 ? "locked" : "unavailable");
       handleResponse(response.status, data);
     }
@@ -175,8 +182,29 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
   }
 }
 
-function statusIsAvailable(status) {
-  return status === 200 || status === 401;
+function isUnauthenticatedResponse(data) {
+  return data?.authenticated === false || data?.error === "invalid_credentials";
+}
+
+function statusIsAvailable(status, data) {
+  return status === 200 || (status === 401 && isUnauthenticatedResponse(data));
+}
+
+function responseErrorMessage(status, data, fallback) {
+  if (status === 400) {
+    return "The sign-in request format was rejected. Check the entered values, refresh this page, and try again (HTTP 400).";
+  }
+  if (status === 401) {
+    return "Administrator sign-in is unavailable because the service returned an unexpected authentication response. Refresh this page and try again (HTTP 401).";
+  }
+  if (status === 403) {
+    return "Sign-in was blocked for this site address. Open https://happy-water-081843810.4.azurestaticapps.net and refresh the page before trying again (HTTP 403).";
+  }
+  if (status === 404) {
+    return "The sign-in connection is out of date or unavailable. Refresh this page to load the latest connection, then try again (HTTP 404).";
+  }
+  if (status === 503) return data?.error === "auth_not_configured" ? SETUP_MESSAGE : UNAVAILABLE_MESSAGE;
+  return fallback;
 }
 
 function checkSession() {
@@ -194,7 +222,7 @@ function checkSession() {
       return;
     }
     clearSession();
-    if (status === 401 && data?.authenticated === false) {
+    if (status === 401 && isUnauthenticatedResponse(data)) {
       const signedOut = signOutUnconfirmed;
       signOutUnconfirmed = false;
       notice(signedOut ? "You’re signed out." : "");
@@ -205,7 +233,8 @@ function checkSession() {
       notice("Sign-out could not be confirmed. Try again.", true);
     } else {
       availability("unavailable");
-      notice(status === 503 ? UNAVAILABLE_MESSAGE : "Your session could not be verified. Try again.", true);
+      notice(responseErrorMessage(status, data, status === 200
+        ? INVALID_SESSION_MESSAGE : "Your session could not be verified. Try again."), true);
     }
   }, () => {
     clearSession();
@@ -245,13 +274,12 @@ form.addEventListener("submit", (event) => {
     }
     clearSession();
     if (status === 200) availability("unavailable");
-    const message = status === 401
+    const message = status === 401 && isUnauthenticatedResponse(data)
       ? "Sign-in failed. Check your administrator ID and password."
       : status === 429
         ? "Sign-in is temporarily locked. Try again later."
-        : status === 503
-          ? UNAVAILABLE_MESSAGE
-          : "Sign-in could not be completed. Try again.";
+        : responseErrorMessage(status, data, status === 200
+          ? INVALID_SESSION_MESSAGE : "Sign-in could not be completed. Try again.");
     notice(message, true);
   }, () => {
     clearSession();

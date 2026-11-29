@@ -14,8 +14,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def get(path):
-    request = urllib.request.Request(ORIGIN + path, headers={"Cache-Control": "no-cache"})
+def send(path, *, body=None):
+    headers = {"Cache-Control": "no-cache"}
+    if body is not None:
+        headers.update({"Content-Type": "application/json", "Origin": ORIGIN})
+    request = urllib.request.Request(ORIGIN + path, headers=headers, data=body)
     try:
         response = urllib.request.build_opener(NoRedirect).open(request, timeout=10)
     except urllib.error.HTTPError as error:
@@ -25,6 +28,32 @@ def get(path):
         if len(body) > 131072:
             raise ValueError("Unexpected public response size")
         return response.status, response.headers, body
+
+
+def get(path):
+    return send(path)
+
+
+def post():
+    # No cookie or credentials: logout only clears this probe's nonexistent
+    # session and must never call the password checker or change account state.
+    return send("/api/console/logout", body=b"{}")
+
+
+def check_anonymous_post(session_status):
+    status, headers, body = post()
+    safe_metadata = "HTTP " + str(status)
+    if "application/json" not in headers.get("Content-Type", "").lower() or "no-store" not in headers.get("Cache-Control", "").lower():
+        raise ValueError("Anonymous POST headers check failed (" + safe_metadata + ")")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        raise ValueError("Anonymous POST returned invalid JSON (" + safe_metadata + ")") from None
+    if status == 200 and data == {"authenticated": False}:
+        return
+    if session_status == 503 and status == 503 and data in ({"error": "auth_unavailable"}, {"error": "auth_not_configured"}):
+        return
+    raise ValueError("Anonymous POST request-format check failed (" + safe_metadata + ")")
 
 
 def verify():
@@ -44,18 +73,23 @@ def verify():
     except ValueError:
         raise ValueError("Anonymous API returned invalid JSON (" + safe_metadata + ")") from None
     if status == 401 and data == {"authenticated": False}:
-        return "Admin page and API verified. Private account service is ready for sign-in."
-    if status == 429 and data in ({"error": "account_locked"}, {"error": "auth_busy"}):
-        return "Admin page and API verified. Administrator sign-in is temporarily rate-limited."
-    if status == 503 and data == {"error": "auth_unavailable"}:
-        return "Admin page and API verified. Private account setup or storage configuration is still required."
-    raise ValueError("Unexpected anonymous API response (" + safe_metadata + ")")
+        result = "Admin page and GET/POST API verified. Private account service is ready for sign-in."
+    elif status == 429 and data in ({"error": "account_locked"}, {"error": "auth_busy"}):
+        result = "Admin page and GET/POST API verified. Administrator sign-in is temporarily rate-limited."
+    elif status == 503 and data == {"error": "auth_not_configured"}:
+        result = "Admin page and GET/POST API verified. Private Azure Shell account setup is still required."
+    elif status == 503 and data == {"error": "auth_unavailable"}:
+        result = "Admin page and GET/POST API verified. Private account setup or storage configuration is still required."
+    else:
+        raise ValueError("Unexpected anonymous API response (" + safe_metadata + ")")
+    check_anonymous_post(status)
+    return result
 
 
 if __name__ == "__main__":
     for attempt in range(24):
         try:
-            print(verify())
+            print("::notice::" + verify())
             break
         except (ValueError, OSError) as error:
             # Only our fixed messages and numeric response metadata may reach logs.

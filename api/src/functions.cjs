@@ -30,8 +30,14 @@ function adaptRequest(request) {
   }
 
   let bytes;
-  if (Buffer.isBuffer(request.bufferBody)) {
+  if (Buffer.isBuffer(request.bufferBody) || request.bufferBody instanceof Uint8Array) {
     bytes = request.bufferBody;
+  } else if (Buffer.isBuffer(request.rawBody) || request.rawBody instanceof Uint8Array) {
+    bytes = request.rawBody;
+  } else if (Buffer.isBuffer(request.body) || request.body instanceof Uint8Array) {
+    // Explicit binary HTTP bindings can expose original bytes in body itself.
+    // Accept bytes, never recreate a request from an already parsed JSON object.
+    bytes = request.body;
   } else if (typeof request.rawBody === 'string') {
     if (Buffer.byteLength(request.rawBody, 'utf8') > BODY_LIMIT) throw new InvalidRequest(413);
     bytes = Buffer.from(request.rawBody, 'utf8');

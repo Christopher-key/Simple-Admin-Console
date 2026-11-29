@@ -87,6 +87,12 @@ If the first request is unavailable while Azure applies settings, retry after
 the managed API has restarted. Do not enter your password until using this HTTPS
 site and the expected administrator sign-in page.
 
+If the page reports incomplete account setup, finish the private enrollment
+command above (or `--action configure --apply` if the account already exists).
+After a site update, refresh the page to load its current API paths. Request
+errors show a safe HTTP status for troubleshooting; never include your password
+or private setup output when reporting an error.
+
 ## Login protections and limits
 
 - One persisted administrator account; no public create/list account routes.

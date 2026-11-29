@@ -228,6 +228,14 @@ test('logout revokes the supplied token before clearing its secure cookie', asyn
   assert.deepEqual(invalid.calls, []);
 });
 
+test('anonymous logout checks cannot authenticate or change account sessions', async () => {
+  const { handlers, calls } = harness();
+  const result = await handlers.logout(request({ json: {} }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody, { authenticated: false });
+  assert.deepEqual(calls, []);
+});
+
 test('logout storage failure does not pretend to revoke a session', async () => {
   const { handlers } = harness({ logout: async () => { throw new Error('secret storage URL'); } });
   assertError(await handlers.logout(request({ json: {}, headers: { cookie: `${COOKIE}=${TOKEN}` } })), 503, 'auth_unavailable');
@@ -256,11 +264,11 @@ test('missing or changed canonical-origin configuration fails closed for every e
     const { handlers, calls } = harness({}, allowedOrigin ?? null);
     for (const operation of ['login', 'session', 'logout']) {
       assertError(await handlers[operation](request({ method: operation === 'session' ? 'GET' : 'POST',
-        json: operation === 'logout' ? {} : CREDENTIALS })), 503, 'auth_unavailable');
+        json: operation === 'logout' ? {} : CREDENTIALS })), 503, 'auth_not_configured');
     }
     assert.deepEqual(calls, []);
   }
-  assertError(await createHttpHandlers().session(request({ method: 'GET' })), 503, 'auth_unavailable');
+  assertError(await createHttpHandlers().session(request({ method: 'GET' })), 503, 'auth_not_configured');
 });
 
 test('invalid authentication service results fail closed before a session cookie is issued', async () => {

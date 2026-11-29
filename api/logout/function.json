@@ -7,6 +7,7 @@
       "direction": "in",
       "name": "request",
       "authLevel": "anonymous",
+      "dataType": "binary",
       "methods": ["post"],
       "route": "console/logout"
     },

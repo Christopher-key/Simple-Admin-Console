@@ -104,7 +104,7 @@ export function createHttpHandlers({ authService, allowedOrigin } = {}) {
   function handler(method, operation) {
     return async (request) => {
       try {
-        if (!configured) throw new Error('Unavailable configuration.');
+        if (!configured) return response(503, { error: 'auth_not_configured' });
         if (request.method !== method) throw new RequestError(405);
         if (method === 'POST' && request.headers.get('origin') !== allowedOrigin) {
           throw new RequestError(403, 'origin_forbidden');
