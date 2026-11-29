@@ -141,15 +141,27 @@ test('unexpected handler and serialization failures return generic private 503 r
   }
 });
 
-test('explicit metadata exposes all anonymous admin routes through the CommonJS entry points', async () => {
+test('explicit metadata exposes console authentication routes through the CommonJS entry points', async () => {
   for (const [name, method] of [['login', 'post'], ['session', 'get'], ['logout', 'post']]) {
     const metadata = JSON.parse(await readFile(new URL(`../${name}/function.json`, import.meta.url), 'utf8'));
     assert.equal(metadata.scriptFile, '../src/functions.cjs');
     assert.equal(metadata.entryPoint, name);
     assert.equal(typeof functions[name], 'function');
     assert.deepEqual(metadata.bindings, [
-      { type: 'httpTrigger', direction: 'in', name: 'request', authLevel: 'anonymous', methods: [method], route: `admin/${name}` },
+      { type: 'httpTrigger', direction: 'in', name: 'request', authLevel: 'anonymous', methods: [method], route: `console/${name}` },
       { type: 'http', direction: 'out', name: '$return' },
     ]);
+  }
+});
+
+test('HTTP route definitions avoid Azure Functions reserved management namespaces', async () => {
+  // Azure's ScriptHost.ValidateHttpFunction rejects these prefixes before indexing.
+  // https://github.com/Azure/azure-functions-host/blob/dev/src/WebJobs.Script/Host/ScriptHost.cs
+  for (const name of ['login', 'session', 'logout']) {
+    const metadata = JSON.parse(await readFile(new URL(`../${name}/function.json`, import.meta.url), 'utf8'));
+    const trigger = metadata.bindings.find(binding => binding.type === 'httpTrigger');
+    assert.equal(typeof trigger.route, 'string');
+    const route = trigger.route.replace(/^\/+|\/+$/g, '');
+    assert.doesNotMatch(route, /^(admin|runtime)/i, 'Azure refuses reserved route: ' + route);
   }
 });

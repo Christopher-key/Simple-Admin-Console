@@ -1,7 +1,7 @@
 # Simple Admin Console website
 
-The static website calls its own `/api/admin/login`, `/api/admin/session` and
-`/api/admin/logout` endpoints. It does not call Simple Budget. A valid server
+The static website calls its own `/api/console/login`, `/api/console/session` and
+`/api/console/logout` endpoints. It does not call Simple Budget. A valid server
 session is required before displaying the signed-in confirmation.
 
 Public site: https://happy-water-081843810.4.azurestaticapps.net/

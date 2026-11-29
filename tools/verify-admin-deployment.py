@@ -33,7 +33,7 @@ def verify():
         raise ValueError("Public page check failed (HTTP " + str(status) + "; expected login markers missing)")
     if b'Login page preview' in body or b'No live service connection' in body:
         raise ValueError("Old preview page still available")
-    status, headers, body = get("/api/admin/session")
+    status, headers, body = get("/api/console/session")
     json_header = "application/json" in headers.get("Content-Type", "").lower()
     private_header = "no-store" in headers.get("Cache-Control", "").lower()
     safe_metadata = "HTTP " + str(status) + "; JSON header=" + str(json_header) + "; no-store=" + str(private_header)

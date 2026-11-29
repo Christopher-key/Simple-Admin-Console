@@ -8,7 +8,7 @@
       "name": "request",
       "authLevel": "anonymous",
       "methods": ["post"],
-      "route": "admin/login"
+      "route": "console/login"
     },
     {
       "type": "http",

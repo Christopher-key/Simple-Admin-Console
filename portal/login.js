@@ -188,7 +188,7 @@ function checkSession() {
 
   authenticated = false;
   notice("Checking your session…");
-  request("session", "/api/admin/session", "GET", undefined, (status, data) => {
+  request("session", "/api/console/session", "GET", undefined, (status, data) => {
     if (status === 200 && !signOutUnconfirmed && acceptSession(data)) {
       notice();
       return;
@@ -235,7 +235,7 @@ form.addEventListener("submit", (event) => {
   clearSession();
   signOutUnconfirmed = false;
   notice("Signing in…");
-  request("login", "/api/admin/login", "POST", {
+  request("login", "/api/console/login", "POST", {
     identifier: identifier.value.trim(),
     password: password.value
   }, (status, data) => {
@@ -268,7 +268,7 @@ signOutButton.addEventListener("click", () => {
   form.reset();
   hidePassword();
   notice("Signing out…");
-  request("logout", "/api/admin/logout", "POST", {}, (status, data) => {
+  request("logout", "/api/console/logout", "POST", {}, (status, data) => {
     if (status === 200 && data?.authenticated === false) {
       signOutUnconfirmed = false;
       notice("You’re signed out.");
