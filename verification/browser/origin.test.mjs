@@ -16,7 +16,8 @@ const executablePath = [process.env.ADMIN_TEST_BROWSER_PATH, '/usr/bin/google-ch
 assert.ok(executablePath, 'Chrome or Chromium is required for the browser-origin security regression test.');
 
 // Only synthetic credentials and local mocked network responses are used.
-const token = Buffer.alloc(32, 17).toString('base64url');
+let token = Buffer.alloc(32, 17).toString('base64url');
+let pageKey = null;
 let active = false;
 let expiresAt = 0;
 let loginCalls = 0;
@@ -27,6 +28,18 @@ let abortNextAction = false;
 let controlReads = 0;
 let logsReads = 0;
 let logsUnavailable = false;
+let sessionReads = 0;
+let automaticRelocks = 0;
+let heldRequest = null;
+function holdRequest(operation, { before = false, match = () => true } = {}) {
+  assert.equal(heldRequest, null);
+  let arrivedResolve, releaseResolve, finishedResolve;
+  const arrived = new Promise(resolve => { arrivedResolve = resolve; });
+  const released = new Promise(resolve => { releaseResolve = resolve; });
+  const finished = new Promise(resolve => { finishedResolve = resolve; });
+  heldRequest = { operation, before, match, arrivedResolve, released, finishedResolve };
+  return { arrived, release: releaseResolve, finished };
+}
 let logsSnapshot = { startedAt: Date.now() - 60000, totalFailedLogins: 3, consecutiveFailedLogins: 2,
   lastFailedAt: Date.now() - 10000,
   events: [{ id: '11111111-1111-4111-8111-111111111111', at: Date.now() - 10000, kind: 'login_failed', resolution: null }] };
@@ -35,16 +48,26 @@ let controlState = { control: { locked: false, generation: 1, updatedAt: new Dat
 const handlers = functions.createLegacyAdapter(createHttpHandlers({
   allowedOrigin: ALLOWED_ORIGIN,
   authService: {
-    async login() { loginCalls++; active = true; expiresAt = Date.now() + 900000; return { token, expiresAt }; },
-    async session(value) { return active && value === token && expiresAt > Date.now() ? { authenticated: true, expiresAt } : null; },
-    async logout() { logoutCalls++; active = false; },
-    async logs(value) {
+    async login() {
+      loginCalls++;
+      token = Buffer.alloc(32, loginCalls + 17).toString('base64url');
+      pageKey = Buffer.alloc(32, loginCalls + 81).toString('base64url');
+      active = true;
+      expiresAt = Date.now() + 600000;
+      return { token, pageKey, expiresAt };
+    },
+    async session(value, key) { return active && value === token && key === pageKey && expiresAt > Date.now() ? { authenticated: true, expiresAt } : null; },
+    async logout(value, key) {
+      logoutCalls++;
+      if (value === token && (key === undefined || key === pageKey)) active = false;
+    },
+    async logs(value, key) {
       logsReads++;
-      if (!active || value !== token || expiresAt <= Date.now()) return null;
+      if (!active || value !== token || key !== pageKey || expiresAt <= Date.now()) return null;
       if (logsUnavailable) throw { status: 503, code: 'auth_unavailable' };
       return structuredClone(logsSnapshot);
     },
-    async recordControl(value) { return active && value === token && expiresAt > Date.now() ? true : null; },
+    async recordControl(value, input, key) { return active && value === token && key === pageKey && expiresAt > Date.now() ? true : null; },
   },
   controlService: {
     async status() { controlReads++; return structuredClone(controlState); },
@@ -140,6 +163,11 @@ try {
       const operation = routes.get(url.pathname);
       assert.ok(operation, 'Frontend requested a deployed API route.');
       const headers = await request.allHeaders();
+      if (operation === 'session') {
+        sessionReads++;
+        assert.equal(headers['x-console-page-key'], undefined, 'Readiness checks never carry page proof.');
+      }
+      if (headers['x-console-relock'] === '1') automaticRelocks++;
       if (request.method() === 'POST') posts.push({ operation, origin: headers.origin, referer: headers.referer, baseline: url.searchParams.has('bad_policy') });
       if (['shutdown', 'reopen'].includes(operation) && abortNextAction) {
         abortNextAction = false;
@@ -148,9 +176,35 @@ try {
       if (operation === 'logout' && redirectLogout) {
         return route.fulfill({ status: 302, headers: { Location: ALLOWED_ORIGIN + '/redirect-target' }, body: '' });
       }
+      const gate = heldRequest?.operation === operation && heldRequest.match(headers) ? heldRequest : null;
+      if (gate) {
+        heldRequest = null;
+        if (gate.before) {
+          gate.arrivedResolve();
+          await gate.released;
+        }
+      }
       const reply = await handlers[operation]({}, {
         method: request.method(), headers, bufferBody: Buffer.from(request.postData() ?? ''),
       });
+      if (headers['x-console-relock'] === '1') {
+        assert.equal(Object.keys(reply.headers).some(name => name.toLowerCase() === 'set-cookie'), false,
+          'Automatic relock must never clear a later login cookie.');
+      }
+      if (gate) {
+        if (!gate.before) {
+          gate.arrivedResolve();
+          await gate.released;
+        }
+        try {
+          await route.fulfill({ status: reply.status, headers: reply.headers, body: reply.body });
+        } catch {
+          // Relock deliberately aborts the page's pending request.
+        } finally {
+          gate.finishedResolve();
+        }
+        return;
+      }
       return route.fulfill({ status: reply.status, headers: reply.headers, body: reply.body });
     }
     const files = { '/private-operator-page': 'index.html', '/styles.css': 'styles.css', '/login.js': 'login.js' };
@@ -321,13 +375,207 @@ try {
   assert.equal(await page.locator('#failed-login-total').textContent(), '—');
   assert.equal(await page.locator('#log-events li').count(), 0);
 
+  const signIn = async (target = page) => {
+    await target.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
+    await target.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
+    await target.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await target.getByRole('heading', { name: 'You’re signed in' }).waitFor();
+    await target.waitForFunction(() => ['Open', 'Shutdown'].includes(document.querySelector('#budget-status-label').textContent));
+  };
+  const assertLocked = async (target = page) => {
+    assert.equal(await target.locator('#login-form').isVisible(), true);
+    assert.equal(await target.locator('#session-panel').isVisible(), false);
+    assert.equal(await target.locator('#budget-controls').isVisible(), false);
+    assert.equal(await target.locator('#logs-screen').isVisible(), false);
+    assert.equal(await target.locator('#console-nav').isVisible(), false);
+    assert.equal(await target.locator('.intro-panel').isVisible(), true);
+    assert.equal(await target.locator('.login-layout').evaluate(element => element.classList.contains('is-unlocked')), false);
+    assert.equal(await target.locator('#admin-password').inputValue(), '');
+    assert.equal(await target.locator('#admin-password').getAttribute('type'), 'password');
+    assert.equal(await target.locator('#failed-login-total').textContent(), '—');
+    assert.equal(await target.locator('#log-events li').count(), 0);
+  };
+  const waitReady = async (target = page) => {
+    await target.waitForFunction(() => document.querySelector('#sign-in-status').dataset.state === 'available'
+      && !document.querySelector('#submit-button').disabled);
+  };
+  const resume = async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await waitReady();
+    await assertLocked();
+  };
+
+  // An active HttpOnly cookie cannot authorize any protected endpoint alone.
+  await signIn();
+  const beforeCookieOnlyActions = controlActions.length;
+  const liveSessionCookies = await context.cookies(ALLOWED_ORIGIN);
+  assert.ok(liveSessionCookies.some(cookie => cookie.httpOnly && cookie.value === token));
+  const cookieOnlyStatuses = [];
+  for (const [path, method] of [['session', 'GET'], ['logs', 'GET'], ['budget', 'GET'],
+    ['budget/shutdown', 'POST'], ['budget/reopen', 'POST']]) {
+    // Keep the same active synthetic cookie so each endpoint independently
+    // receives cookie-only access rather than an anonymous request.
+    await context.addCookies(liveSessionCookies);
+    cookieOnlyStatuses.push(await page.evaluate(async ({ path, method }) => {
+      const reply = await fetch('/api/console/' + path, { method, credentials: 'same-origin', mode: 'same-origin',
+        referrerPolicy: 'strict-origin', redirect: 'error', cache: 'no-store',
+        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
+        body: method === 'POST' ? '{}' : undefined });
+      return reply.status;
+    }, { path, method }));
+  }
+  assert.deepEqual(cookieOnlyStatuses, [401, 401, 401, 401, 401]);
+  await context.addCookies(liveSessionCookies);
+  assert.equal(controlActions.length, beforeCookieOnlyActions);
+  assert.equal(await page.evaluate(() => document.cookie), '', 'The session cookie remains HttpOnly.');
+
+  // Reload discards the only page proof and must return to credential entry.
+  const beforeReloadLogins = loginCalls;
+  const beforeReloadControls = controlReads;
+  await page.reload();
+  await waitReady();
+  await assertLocked();
+  assert.equal(loginCalls, beforeReloadLogins);
+  assert.equal(controlReads, beforeReloadControls);
+
+  // A new document shares cookies but never the current page's in-memory proof.
+  const otherPage = await context.newPage();
+  await otherPage.goto(ALLOWED_ORIGIN + '/private-operator-page');
+  await waitReady(otherPage);
+  await assertLocked(otherPage);
+  assert.equal(loginCalls, beforeReloadLogins);
+  await otherPage.close();
+  await resume();
+
+  // Blur locks immediately, clears rendered history, and focus only checks readiness.
+  await signIn();
+  await page.getByRole('button', { name: 'Logs', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#failed-login-total').textContent === '0');
+  const beforeBlurLogins = loginCalls;
+  const beforeBlurReads = controlReads;
+  const beforeBlurRelocks = automaticRelocks;
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await assertLocked();
+  await resume();
+  assert.equal(loginCalls, beforeBlurLogins);
+  assert.equal(controlReads, beforeBlurReads);
+  assert.ok(automaticRelocks > beforeBlurRelocks);
+
+  // Visibility, freeze, and a back/forward-cache lifecycle all discard access.
+  await signIn();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await assertLocked();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await waitReady();
+  await assertLocked();
+  await signIn();
+  await page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+  await assertLocked();
+  await resume();
+  await signIn();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+  await assertLocked();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await waitReady();
+  await assertLocked();
+
+  // A successful login response arriving after blur cannot unlock the page.
+  const delayedLogin = holdRequest('login');
+  await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
+  await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await delayedLogin.arrived;
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await assertLocked();
+  delayedLogin.release();
+  await delayedLogin.finished;
+  await resume();
+  await assertLocked();
+
+  // A submitted action may complete on the server after the page locks. Its
+  // response is ignored, and the fixed warning never claims cancellation.
+  await signIn();
+  const delayedAction = holdRequest('shutdown');
+  const beforeDelayedActions = controlActions.length;
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirm shutdown', exact: true }).click();
+  await delayedAction.arrived;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('blur'));
+    document.dispatchEvent(new Event('freeze'));
+  });
+  await assertLocked();
+  const actionLockMessage = 'Console locked. A service action may still complete. Sign in again and refresh status before taking further action.';
+  assert.equal(await page.locator('#form-feedback').textContent(), actionLockMessage);
+  delayedAction.release();
+  await delayedAction.finished;
+  await resume();
+  assert.equal(await page.locator('#form-feedback').textContent(), actionLockMessage);
+  assert.equal(controlActions.length, beforeDelayedActions + 1, 'Lock never retries a submitted service action.');
+
+  // A late automatic revocation uses the old cookie and old key, and its
+  // response cannot delete or revoke a successful subsequent credential login.
+  await signIn();
+  const delayedRelock = holdRequest('logout', { before: true, match: headers => headers['x-console-relock'] === '1' });
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await delayedRelock.arrived;
+  await resume();
+  await signIn();
+  delayedRelock.release();
+  await delayedRelock.finished;
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Shutdown', { exact: true }).waitFor();
+  assert.equal(await page.locator('#budget-controls').isVisible(), true);
+  assert.ok((await context.cookies()).some(cookie => cookie.httpOnly && cookie.value === token));
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await assertLocked();
+
+  // An initially hidden document does not request readiness or restore access.
+  const hiddenPage = await context.newPage();
+  await hiddenPage.addInitScript(() => {
+    window.__testHidden = true;
+    Object.defineProperty(document, 'visibilityState', { configurable: true,
+      get: () => window.__testHidden ? 'hidden' : 'visible' });
+  });
+  const beforeHiddenSessionReads = sessionReads;
+  await hiddenPage.goto(ALLOWED_ORIGIN + '/private-operator-page');
+  await assertLocked(hiddenPage);
+  assert.equal(sessionReads, beforeHiddenSessionReads);
+  await hiddenPage.evaluate(() => {
+    window.__testHidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await waitReady(hiddenPage);
+  await assertLocked(hiddenPage);
+  await hiddenPage.close();
+  await resume();
+
+  // Activity midway through the fixed ten-minute lease does not extend it.
+  // A slightly slow device clock is accepted, but can never extend the local
+  // lease beyond ten minutes. Virtual time avoids a real ten-minute test wait.
+  await page.clock.install({ time: new Date(Date.now() - 30_000) });
+  await signIn();
+  await page.clock.fastForward(5 * 60_000);
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Shutdown', { exact: true }).waitFor();
+  await page.clock.fastForward(5 * 60_000 + 1);
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  await assertLocked();
+
   for (const post of posts.filter(post => !post.baseline)) {
     assert.equal(post.origin, ALLOWED_ORIGIN);
     assert.equal(post.referer, ALLOWED_ORIGIN + '/');
     assert.ok(!post.referer.includes('private-operator-page') && !post.referer.includes('synthetic-do-not-transmit'));
   }
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
-  console.log('Browser security regression passed: manual controls require sign-in, confirmation, recovery reason and fresh state; uncertain writes are not replayed. Login and controls preserve canonical Origin, origin-only Referer, redirect denial and empty browser storage.');
+  console.log('Browser security regression passed: page-memory proof, lifecycle relocking, ignored late replies and a fixed ten-minute lease protect controls and logs. Manual controls, cookie-only denial, Origin/Referer privacy, redirects and empty browser storage passed.');
 } finally {
   await browser.close();
 }

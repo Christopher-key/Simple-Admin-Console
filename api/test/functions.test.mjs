@@ -6,6 +6,7 @@ import { ALLOWED_ORIGIN, createHttpHandlers } from '../src/http.mjs';
 
 const { createLegacyAdapter } = functions;
 const TOKEN = Buffer.alloc(32, 42).toString('base64url');
+const PAGE_KEY = Buffer.alloc(32, 43).toString('base64url');
 const COOKIE = '__Host-simple_admin_session';
 const CREDENTIALS = { identifier: 'administrator@example.test', password: 'administrator password ☃' };
 
@@ -23,10 +24,10 @@ function harness() {
   const authService = {
     async login(credentials) {
       calls.push(['login', credentials]);
-      return { token: TOKEN, expiresAt: 1_800_000_900_000 };
+      return { token: TOKEN, pageKey: PAGE_KEY, expiresAt: 1_800_000_600_000 };
     },
-    async session(token) { calls.push(['session', token]); return null; },
-    async logout(token) { calls.push(['logout', token]); },
+    async session(token, pageKey) { calls.push(['session', token, pageKey]); return null; },
+    async logout(...args) { calls.push(['logout', ...args]); },
   };
   return {
     calls,
@@ -43,7 +44,7 @@ function assertError(result, status, code = 'invalid_request') {
   assert.equal(result.isRaw, true);
 }
 
-test('legacy adapter forwards raw UTF-8 bytes, method, origin, and cookies to modern handlers', async () => {
+test('legacy adapter forwards raw UTF-8 bytes, method, origin, cookies, and page proof to modern handlers', async () => {
   const bytes = Buffer.from(' { "value": "☃" }\n');
   let received;
   const adapter = createLegacyAdapter({ async login(input) {
@@ -51,12 +52,17 @@ test('legacy adapter forwards raw UTF-8 bytes, method, origin, and cookies to mo
       method: input.method,
       origin: input.headers.get('origin'),
       cookie: input.headers.get('cookie'),
+      pageKey: input.headers.get('x-console-page-key'),
+      relock: input.headers.get('x-console-relock'),
       bytes: Buffer.from(await new Response(input.body).arrayBuffer()),
     };
     return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ok: true } };
   } });
-  await adapter.login({}, request({ bufferBody: bytes, rawBody: 'ignored', headers: { Cookie: `${COOKIE}=${TOKEN}` } }));
-  assert.deepEqual(received, { method: 'POST', origin: ALLOWED_ORIGIN, cookie: `${COOKIE}=${TOKEN}`, bytes });
+  await adapter.login({}, request({ bufferBody: bytes, rawBody: 'ignored', headers: {
+    Cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Page-Key': PAGE_KEY, 'X-Console-Relock': '1',
+  } }));
+  assert.deepEqual(received, { method: 'POST', origin: ALLOWED_ORIGIN, cookie: `${COOKIE}=${TOKEN}`,
+    pageKey: PAGE_KEY, relock: '1', bytes });
 });
 
 test('rawBody UTF-8 strings retain their exact bytes and override parsed bodies', async () => {
@@ -138,9 +144,31 @@ test('legacy adapter preserves the same-origin guard before authentication', asy
 test('legacy replies serialize JSON once and preserve Set-Cookie exactly', async () => {
   const { adapter } = harness();
   const result = await adapter.login({}, request());
-  assert.deepEqual(JSON.parse(result.body), { authenticated: true, expiresAt: 1_800_000_900_000 });
-  assert.equal(result.headers['Set-Cookie'], `${COOKIE}=${TOKEN}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=900`);
+  assert.deepEqual(JSON.parse(result.body), { authenticated: true, pageKey: PAGE_KEY, expiresAt: 1_800_000_600_000 });
+  assert.equal(result.headers['Set-Cookie'], `${COOKIE}=${TOKEN}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=600`);
   assert.equal(result.isRaw, true);
+});
+
+test('legacy protected requests pass their page key to the session service', async () => {
+  const { adapter, calls } = harness();
+  const result = await adapter.session({}, request({ method: 'GET', headers: {
+    Cookie: `${COOKIE}=${TOKEN}`, 'x-CONSOLE-page-KEY': PAGE_KEY,
+  } }));
+  assert.equal(result.status, 401);
+  assert.deepEqual(JSON.parse(result.body), { authenticated: false });
+  assert.deepEqual(calls, [['session', TOKEN, PAGE_KEY]]);
+});
+
+test('legacy automatic relock replies do not clear the browser cookie', async () => {
+  const { adapter, calls } = harness();
+  const result = await adapter.logout({}, request({ rawBody: '{}', headers: {
+    Cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Relock': '1', 'X-Console-Page-Key': PAGE_KEY,
+  } }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.body), { authenticated: false });
+  assert.equal(result.headers['Set-Cookie'], undefined);
+  assert.equal(result.isRaw, true);
+  assert.deepEqual(calls, [['logout', TOKEN, PAGE_KEY]]);
 });
 
 test('GET session requests do not stream a body and preserve unauthenticated JSON and cookie clearing', async () => {

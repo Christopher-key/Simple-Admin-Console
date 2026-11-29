@@ -26,8 +26,9 @@ during reset, unlock or disable; explicit reset can discard invalid log metadata
 while recovering credentials. The full product data-retention policy is separate.
 
 Log reads and service-action logging require a current server-validated admin
-session. Anonymous requests cannot read logs. The browser clears rendered logs
-on logout, expiry, navigation and session revalidation; it does not save them in
+session and its page-memory key. Anonymous and cookie-only requests cannot read
+logs. The browser clears rendered logs on logout, ten-minute expiry, navigation,
+loss of focus and page hiding; it does not save them in
 localStorage or sessionStorage. API replies use `Cache-Control: no-store`.
 
 Only generated event IDs, timestamps, fixed event types and fixed reopening

@@ -65,11 +65,11 @@ import {createAuthService} from './api/src/auth.mjs';
 let state=JSON.parse(await new Promise(resolve=>{let text='';process.stdin.on('data',x=>text+=x);process.stdin.on('end',()=>resolve(text));}));
 const service=createAuthService({store:{read:async()=>structuredClone(state),update:async mutation=>{const result=mutation(structuredClone(state));state=result.state;return result.result;}}});
 const login=await service.login({identifier:'test-admin',password:'synthetic-test-password-only'});
-if(!(await service.session(login.token))?.authenticated)throw Error('Cross-language verifier failed');
-const logs=await service.logs(login.token);
+if(!(await service.session(login.token,login.pageKey))?.authenticated)throw Error('Cross-language verifier failed');
+const logs=await service.logs(login.token,login.pageKey);
 if(logs.totalFailedLogins!==1||logs.startedAt!==1000||logs.events[0].kind!=='login_succeeded')throw Error('Cross-language audit preservation failed');
 await service.logout(login.token);
-if(await service.session(login.token))throw Error('Revocation failed');
+if(await service.session(login.token,login.pageKey))throw Error('Revocation failed');
 console.log('Interoperability passed');
 """
         result = subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps(state), text=True,

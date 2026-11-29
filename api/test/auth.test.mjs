@@ -7,7 +7,8 @@ import { AuthError, createAuthService } from '../src/auth.mjs';
 
 const PASSWORD = 'a long administrator password';
 const IDENTIFIER = 'administrator@example.test';
-const LIFETIME = 15 * 60 * 1000;
+const LIFETIME = 10 * 60 * 1000;
+const LOCK_LIFETIME = 15 * 60 * 1000;
 const salt = randomBytes(16);
 const passwordHash = await promisify(scrypt)(PASSWORD, salt, 32,
   { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 });
@@ -65,17 +66,20 @@ test('login normalizes the identifier and stores only a token digest', async () 
   const result = await login(auth, PASSWORD, '  ADMINISTRATOR@EXAMPLE.TEST  ');
   assert.match(result.token, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(result.expiresAt, now() + LIFETIME);
-  assert.deepEqual(await auth.session(result.token), { authenticated: true, expiresAt: result.expiresAt });
+  assert.deepEqual(await auth.session(result.token, result.pageKey), { authenticated: true, expiresAt: result.expiresAt });
   const state = await store.read();
   assert.deepEqual(state.sessions, [{
-    hash: createHash('sha256').update(result.token).digest('base64url'), createdAt: now(), expiresAt: result.expiresAt,
+    hash: createHash('sha256').update(result.token).digest('base64url'),
+    pageHash: createHash('sha256').update(result.pageKey).digest('base64url'), createdAt: now(), expiresAt: result.expiresAt,
   }]);
   assert.ok(!JSON.stringify(state).includes(result.token));
+  assert.ok(!JSON.stringify(state).includes(result.pageKey));
+  assert.notEqual(result.token, result.pageKey);
   advance(60_000);
-  await auth.session(result.token);
+  await auth.session(result.token, result.pageKey);
   assert.equal((await store.read()).sessions[0].expiresAt, result.expiresAt);
   advance(LIFETIME - 60_000);
-  assert.equal(await auth.session(result.token), null);
+  assert.equal(await auth.session(result.token, result.pageKey), null);
 });
 
 test('wrong password and wrong identifier have the same failure and count attempts', async () => {
@@ -110,12 +114,12 @@ test('five failures lock the account for fifteen minutes without erasing session
     await assert.rejects(login(auth, 'the wrong administrator password'),
       index === 4 ? error(429, 'account_locked') : error(401, 'invalid_credentials'));
   }
-  assert.deepEqual((await store.read()).security, { failedAttempts: 5, lockedUntil: now() + LIFETIME });
+  assert.deepEqual((await store.read()).security, { failedAttempts: 5, lockedUntil: now() + LOCK_LIFETIME });
   assert.equal((await store.read()).sessions.length, 1);
   await assert.rejects(login(auth), error(429, 'account_locked'));
   await assert.rejects(auth.session(null), error(429, 'account_locked'));
-  assert.equal((await auth.session(session.token)).authenticated, true);
-  advance(LIFETIME);
+  assert.equal((await auth.session(session.token, session.pageKey)).authenticated, true);
+  advance(LOCK_LIFETIME);
   await assert.rejects(login(auth, 'the wrong administrator password'), error(401, 'invalid_credentials'));
   assert.deepEqual((await store.read()).security, { failedAttempts: 1, lockedUntil: 0 });
   await login(auth);
@@ -139,7 +143,7 @@ test('concurrent failures and retried CAS callbacks cannot bypass the lock', asy
   }
   assert.equal(failures.filter(result => result.status === 'rejected' && result.reason.status === 401).length, 4);
   assert.equal(failures.filter(result => result.status === 'rejected' && result.reason.status === 429).length, 4);
-  assert.deepEqual((await store.read()).security, { failedAttempts: 5, lockedUntil: now() + LIFETIME });
+  assert.deepEqual((await store.read()).security, { failedAttempts: 5, lockedUntil: now() + LOCK_LIFETIME });
   assert.deepEqual((await store.read()).sessions, []);
   assert.ok(store.calls > 5, 'conflicting writes reran mutators against newer state');
   assert.equal((await store.read()).audit.totalFailedLogins, 5);
@@ -165,9 +169,9 @@ test('a session cannot authenticate before its creation time', async () => {
   const { auth, advance } = harness();
   const result = await login(auth);
   advance(-1);
-  assert.equal(await auth.session(result.token), null);
+  assert.equal(await auth.session(result.token, result.pageKey), null);
   advance(1);
-  assert.deepEqual(await auth.session(result.token), { authenticated: true, expiresAt: result.expiresAt });
+  assert.deepEqual(await auth.session(result.token, result.pageKey), { authenticated: true, expiresAt: result.expiresAt });
 });
 
 test('a lock appearing while credentials are verified blocks an in-flight valid login', async () => {
@@ -175,7 +179,7 @@ test('a lock appearing while credentials are verified blocks an in-flight valid 
   const update = store.update.bind(store);
   store.update = async mutator => {
     const current = await store.read();
-    current.security = { failedAttempts: 5, lockedUntil: now() + LIFETIME };
+    current.security = { failedAttempts: 5, lockedUntil: now() + LOCK_LIFETIME };
     store.replace(current);
     return update(mutator);
   };
@@ -206,10 +210,10 @@ test('only the newest three sessions survive and logout revokes only its token',
     advance(1);
   }
   assert.equal((await store.read()).sessions.length, 3);
-  assert.equal(await auth.session(issued[0].token), null);
+  assert.equal(await auth.session(issued[0].token, issued[0].pageKey), null);
   await auth.logout(issued[2].token);
-  assert.equal(await auth.session(issued[2].token), null);
-  assert.equal((await auth.session(issued[1].token)).authenticated, true);
+  assert.equal(await auth.session(issued[2].token, issued[2].pageKey), null);
+  assert.equal((await auth.session(issued[1].token, issued[1].pageKey)).authenticated, true);
   await auth.logout(issued[2].token);
   await auth.logout('malformed');
   assert.equal(await auth.session('malformed'), null);
@@ -258,14 +262,14 @@ test('legacy account audit begins on the first committed event and totals surviv
   const lastFailedAt = now();
   advance(10);
   const session = await login(auth);
-  const logs = await auth.logs(session.token);
+  const logs = await auth.logs(session.token, session.pageKey);
   assert.equal(logs.startedAt, start);
   assert.equal(logs.totalFailedLogins, 2);
   assert.equal(logs.consecutiveFailedLogins, 0);
   assert.equal(logs.lastFailedAt, lastFailedAt);
   assert.deepEqual(logs.events.map(event => event.kind), ['login_succeeded', 'login_failed', 'login_failed']);
   logs.events[0].kind = 'modified';
-  assert.equal((await auth.logs(session.token)).events[0].kind, 'login_succeeded');
+  assert.equal((await auth.logs(session.token, session.pageKey)).events[0].kind, 'login_succeeded');
 });
 
 test('rejected lock requests do not count as credential failures and lock expiry retains total', async () => {
@@ -277,10 +281,10 @@ test('rejected lock requests do not count as credential failures and lock expiry
   await assert.rejects(login(auth, PASSWORD), error(429, 'account_locked'));
   await assert.rejects(login(auth, 'incorrect password'), error(429, 'account_locked'));
   assert.deepEqual(await store.read(), locked);
-  advance(LIFETIME);
+  advance(LOCK_LIFETIME);
   const session = await login(auth);
-  assert.equal((await auth.logs(session.token)).totalFailedLogins, 5);
-  assert.equal((await auth.logs(session.token)).consecutiveFailedLogins, 0);
+  assert.equal((await auth.logs(session.token, session.pageKey)).totalFailedLogins, 5);
+  assert.equal((await auth.logs(session.token, session.pageKey)).consecutiveFailedLogins, 0);
 });
 
 test('audit history retains only the latest100 events without losing failure totals or exposing credentials', async () => {
@@ -292,9 +296,9 @@ test('audit history retains only the latest100 events without losing failure tot
     assert.equal(await auth.recordControl(session.token, {
       action: index % 2 ? 'shutdown' : 'reopen', outcome: 'requested',
       resolution: index % 2 ? null : 'remediated',
-    }), true);
+    }, session.pageKey), true);
   }
-  const logs = await auth.logs(session.token);
+  const logs = await auth.logs(session.token, session.pageKey);
   assert.equal(logs.events.length, 100);
   assert.equal(new Set(logs.events.map(event => event.id)).size, 100);
   assert.equal(logs.totalFailedLogins, 1);
@@ -303,30 +307,32 @@ test('audit history retains only the latest100 events without losing failure tot
   const persisted = await store.read();
   assert.ok(Buffer.byteLength(JSON.stringify(persisted)) < 32 * 1024);
   const serialized = JSON.stringify(logs);
-  for (const secret of [PASSWORD, IDENTIFIER, session.token, persisted.account.password.hash,
-    persisted.account.identifierHash, persisted.sessions[0].hash]) assert.ok(!serialized.includes(secret));
+  for (const secret of [PASSWORD, IDENTIFIER, session.token, session.pageKey, persisted.account.password.hash,
+    persisted.account.identifierHash, persisted.sessions[0].hash, persisted.sessions[0].pageHash]) assert.ok(!serialized.includes(secret));
   assert.ok(logs.events.every(event => Object.keys(event).sort().join(',') === 'at,id,kind,resolution'));
 });
 
 test('audit reads and control event writes require a current session; anonymous logout never appends', async () => {
   const { auth, store, now, advance } = harness();
   const legacyToken = randomBytes(32).toString('base64url');
-  store.state.sessions = [{ hash: createHash('sha256').update(legacyToken).digest('base64url'), createdAt: now(), expiresAt: now() + LIFETIME }];
-  assert.deepEqual(await auth.logs(legacyToken), { startedAt: null, totalFailedLogins: 0,
+  const pageKey = randomBytes(32).toString('base64url');
+  store.state.sessions = [{ hash: createHash('sha256').update(legacyToken).digest('base64url'),
+    pageHash: createHash('sha256').update(pageKey).digest('base64url'), createdAt: now(), expiresAt: now() + LIFETIME }];
+  assert.deepEqual(await auth.logs(legacyToken, pageKey), { startedAt: null, totalFailedLogins: 0,
     consecutiveFailedLogins: 0, lastFailedAt: null, events: [] });
   assert.equal(await auth.logs(null), null);
   assert.equal(await auth.recordControl(null, { action: 'shutdown', outcome: 'requested', resolution: null }), null);
   await auth.logout('malformed');
   assert.equal(Object.hasOwn(await store.read(), 'audit'), false);
-  assert.equal(await auth.recordControl(legacyToken, { action: 'shutdown', outcome: 'requested', resolution: null }), true);
+  assert.equal(await auth.recordControl(legacyToken, { action: 'shutdown', outcome: 'requested', resolution: null }, pageKey), true);
   await auth.logout(legacyToken);
   const loggedOut = await store.read();
   assert.deepEqual(loggedOut.audit.events.map(event => event.kind), ['shutdown_requested', 'logout']);
   await auth.logout(legacyToken);
   assert.deepEqual((await store.read()).audit, loggedOut.audit);
-  assert.equal(await auth.logs(legacyToken), null);
+  assert.equal(await auth.logs(legacyToken, pageKey), null);
   advance(LIFETIME);
-  assert.equal(await auth.recordControl(legacyToken, { action: 'reopen', outcome: 'succeeded', resolution: 'false-positive' }), null);
+  assert.equal(await auth.recordControl(legacyToken, { action: 'reopen', outcome: 'succeeded', resolution: 'false-positive' }, pageKey), null);
   assert.deepEqual((await store.read()).audit, loggedOut.audit);
 });
 
@@ -343,13 +349,13 @@ test('unexpected audit fields, kinds, resolutions and control metadata fail clos
     state => { state.audit.events = [...state.audit.events, state.audit.events[0]]; },
   ]) {
     const bad = structuredClone(good); change(bad); store.replace(bad);
-    await assert.rejects(auth.logs(session.token), error(503, 'auth_unavailable'));
+    await assert.rejects(auth.logs(session.token, session.pageKey), error(503, 'auth_unavailable'));
   }
   store.replace(good);
   for (const input of [{ action: 'shutdown', outcome: 'requested', resolution: null, password: 'forbidden' },
     { action: 'shutdown', outcome: 'requested', resolution: 'false-positive' },
     { action: 'reopen', outcome: 'raw provider diagnostic', resolution: null }]) {
-    await assert.rejects(auth.recordControl(session.token, input), error(503, 'auth_unavailable'));
+    await assert.rejects(auth.recordControl(session.token, input, session.pageKey), error(503, 'auth_unavailable'));
   }
   assert.deepEqual(await store.read(), good);
 });
@@ -359,9 +365,50 @@ test('expired and reset sessions cannot read logs or append control events', asy
   const issued = await login(auth);
   const before = await store.read();
   advance(LIFETIME);
-  assert.equal(await auth.logs(issued.token), null);
-  assert.equal(await auth.recordControl(issued.token, { action: 'shutdown', outcome: 'requested', resolution: null }), null);
+  assert.equal(await auth.logs(issued.token, issued.pageKey), null);
+  assert.equal(await auth.recordControl(issued.token, { action: 'shutdown', outcome: 'requested', resolution: null }, issued.pageKey), null);
   assert.deepEqual((await store.read()).audit, before.audit);
   store.replace({ ...before, account: { ...before.account, revision: randomUUID() }, sessions: [] });
-  assert.equal(await auth.logs(issued.token), null);
+  assert.equal(await auth.logs(issued.token, issued.pageKey), null);
+});
+
+test('a cookie alone, a page key alone, and a different page key cannot authorize access', async () => {
+  const { auth, store } = harness();
+  const first = await login(auth);
+  const second = await login(auth);
+  const before = await store.read();
+  for (const [cookie, key] of [[first.token, undefined], [first.token, null], [first.token, 'invalid'],
+    [null, first.pageKey], [first.token, second.pageKey], [second.token, first.pageKey]]) {
+    assert.equal(await auth.session(cookie, key), null);
+    assert.equal(await auth.logs(cookie, key), null);
+    assert.equal(await auth.recordControl(cookie, { action: 'shutdown', outcome: 'requested', resolution: null }, key), null);
+  }
+  assert.deepEqual(await store.read(), before);
+  assert.equal((await auth.session(first.token, first.pageKey)).authenticated, true);
+});
+
+test('legacy cookie sessions remain readable for cleanup but require a new credential sign-in', async () => {
+  const { auth, store, now } = harness();
+  const token = randomBytes(32).toString('base64url');
+  const key = randomBytes(32).toString('base64url');
+  const oldHash = createHash('sha256').update(token).digest('base64url');
+  store.state.sessions = [{ hash: oldHash, createdAt: now(), expiresAt: now() + LOCK_LIFETIME }];
+  assert.equal(await auth.session(token, key), null);
+  assert.equal(await auth.logs(token, key), null);
+  const signedIn = await login(auth);
+  assert.equal((await store.read()).sessions.some(session => session.hash === oldHash), false);
+  assert.equal((await auth.session(signedIn.token, signedIn.pageKey)).authenticated, true);
+});
+
+test('a delayed automatic relock is bound to the old page and cannot revoke a newer cookie session', async () => {
+  const { auth, store } = harness();
+  const oldPage = await login(auth);
+  const newPage = await login(auth);
+  const before = await store.read();
+  await auth.logout(newPage.token, oldPage.pageKey);
+  assert.deepEqual(await store.read(), before);
+  assert.equal((await auth.session(newPage.token, newPage.pageKey)).authenticated, true);
+  await auth.logout(oldPage.token, oldPage.pageKey);
+  assert.equal(await auth.session(oldPage.token, oldPage.pageKey), null);
+  assert.equal((await auth.session(newPage.token, newPage.pageKey)).authenticated, true);
 });

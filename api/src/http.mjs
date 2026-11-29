@@ -1,7 +1,7 @@
 export const ALLOWED_ORIGIN = 'https://happy-water-081843810.4.azurestaticapps.net';
 const COOKIE = '__Host-simple_admin_session';
 const BODY_LIMIT = 4 * 1024;
-const SESSION_SECONDS = 900;
+const SESSION_SECONDS = 600;
 const AUDIT_KINDS = new Set(['login_failed', 'login_succeeded', 'account_locked', 'logout',
   'shutdown_requested', 'shutdown_succeeded', 'shutdown_unconfirmed', 'shutdown_rejected',
   'reopen_requested', 'reopen_succeeded', 'reopen_unconfirmed', 'reopen_rejected']);
@@ -45,7 +45,21 @@ function sessionCookie(token) {
 }
 
 function clearCookie() {
+  // Clear only on an explicitly confirmed manual logout. Automatic revocation
+  // and 401 replies can arrive after a newer login in another document.
   return `${COOKIE}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+}
+
+function validPageKey(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value) &&
+    Buffer.from(value, 'base64url').length === 32 && Buffer.from(value, 'base64url').toString('base64url') === value;
+}
+
+function readPageKey(request) {
+  const key = request.headers.get('x-console-page-key');
+  if (key === null) return null;
+  if (!validPageKey(key)) throw new RequestError(400);
+  return key;
 }
 
 function readToken(request) {
@@ -142,8 +156,10 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
     // Recheck the durable session on every status/action request. Client UI
     // state and possession of a control version never grant authority.
     const token = readToken(request);
-    const session = await authService.session(token);
-    if (!session) return response(401, { authenticated: false }, clearCookie());
+    const pageKey = readPageKey(request);
+    if (!pageKey) return response(401, { authenticated: false });
+    const session = await authService.session(token, pageKey);
+    if (!session) return response(401, { authenticated: false });
     if (session.authenticated !== true || !Number.isSafeInteger(session.expiresAt) ||
         session.expiresAt <= Date.now()) throw new Error('Invalid authentication result.');
     if (!controlService || typeof controlService.status !== 'function' ||
@@ -165,8 +181,8 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
       // saved afterward must be reported as uncertain, never safely retryable.
       try {
         if (typeof authService.recordControl !== 'function') throw new Error('Audit unavailable.');
-        const recorded = await authService.recordControl(token, { action, outcome: 'requested', resolution: body.resolution ?? null });
-        if (recorded === null) return response(401, { authenticated: false }, clearCookie());
+        const recorded = await authService.recordControl(token, { action, outcome: 'requested', resolution: body.resolution ?? null }, pageKey);
+        if (recorded === null) return response(401, { authenticated: false });
         if (recorded !== true) throw new Error('Audit unavailable.');
       } catch { throw new RequestError(503, 'audit_unavailable'); }
     }
@@ -190,7 +206,7 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
       }
       if (action) {
         try {
-          if (await authService.recordControl(token, { action, outcome: 'succeeded', resolution: body.resolution ?? null }) !== true) {
+          if (await authService.recordControl(token, { action, outcome: 'succeeded', resolution: body.resolution ?? null }, pageKey) !== true) {
             throw new Error('Audit unavailable.');
           }
         } catch { throw new RequestError(503, 'audit_unavailable'); }
@@ -207,7 +223,7 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
       if (action) {
         try {
           await authService.recordControl(token, { action, outcome: error?.status === 409 ? 'rejected' : 'unconfirmed',
-            resolution: body.resolution ?? null });
+            resolution: body.resolution ?? null }, pageKey);
         } catch { /* The intent remains durable; preserve the uncertain action result. */ }
       }
       const codes = {
@@ -222,9 +238,12 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
   }
   return Object.freeze({
     logs: handler('GET', async request => {
+      const token = readToken(request);
+      const pageKey = readPageKey(request);
+      if (!pageKey) return response(401, { authenticated: false });
       if (typeof authService.logs !== 'function') throw new RequestError(503, 'audit_unavailable');
-      const result = await authService.logs(readToken(request));
-      if (result === null) return response(401, { authenticated: false }, clearCookie());
+      const result = await authService.logs(token, pageKey);
+      if (result === null) return response(401, { authenticated: false });
       return response(200, auditProjection(result));
     }),
     budgetStatus: handler('GET', request => controlOperation(request)),
@@ -237,13 +256,15 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
       const result = await authService.login({ identifier: body.identifier, password: body.password });
       if (!result || !/^[A-Za-z0-9_-]{43}$/.test(result.token) ||
           Buffer.from(result.token, 'base64url').toString('base64url') !== result.token ||
+          !validPageKey(result.pageKey) ||
           !Number.isSafeInteger(result.expiresAt)) throw new Error('Invalid authentication result.');
-      return response(200, { authenticated: true, expiresAt: result.expiresAt }, sessionCookie(result.token));
+      return response(200, { authenticated: true, pageKey: result.pageKey, expiresAt: result.expiresAt }, sessionCookie(result.token));
     }),
     session: handler('GET', async (request) => {
       const token = readToken(request);
-      const result = await authService.session(token);
-      if (!result) return response(401, { authenticated: false }, clearCookie());
+      const pageKey = readPageKey(request);
+      const result = await authService.session(token, pageKey);
+      if (!pageKey || !result) return response(401, { authenticated: false });
       if (result.authenticated !== true || !Number.isSafeInteger(result.expiresAt)) {
         throw new Error('Invalid authentication result.');
       }
@@ -253,6 +274,15 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
       const body = await readJson(request);
       if (Object.keys(body).length !== 0) throw new RequestError(400);
       const token = readToken(request);
+      const relock = request.headers.get('x-console-relock');
+      if (relock !== null) {
+        if (relock !== '1') throw new RequestError(400);
+        const pageKey = readPageKey(request);
+        if (!pageKey) throw new RequestError(400);
+        if (token) await authService.logout(token, pageKey);
+        // A late automatic-relock response must not erase a newer login cookie.
+        return response(200, { authenticated: false });
+      }
       if (token) await authService.logout(token);
       return response(200, { authenticated: false }, clearCookie());
     }),

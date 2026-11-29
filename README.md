@@ -15,3 +15,7 @@ are not configured by this feature.
 
 The authenticated [Logs screen](ADMIN-LOGS.md) shows recorded failed sign-ins
 and the latest 100 administrator events using the existing private auth storage.
+
+Administrator access relocks on refresh, leaving the page or browser focus, and
+after a fixed ten minutes. The page key stays in memory; a session cookie alone
+cannot unlock the console. See [automatic relocking](ADMIN-LOGIN.md#automatic-relocking).

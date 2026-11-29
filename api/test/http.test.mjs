@@ -3,8 +3,9 @@ import test from 'node:test';
 import { ALLOWED_ORIGIN, createHttpHandlers } from '../src/http.mjs';
 
 const TOKEN = Buffer.alloc(32, 42).toString('base64url');
+const PAGE_KEY = Buffer.alloc(32, 43).toString('base64url');
 const COOKIE = '__Host-simple_admin_session';
-const EXPIRES_AT = 1_800_000_900_000;
+const EXPIRES_AT = 1_800_000_600_000;
 const CREDENTIALS = { identifier: 'administrator@example.test', password: 'a long administrator password' };
 
 function request({ method = 'POST', origin = ALLOWED_ORIGIN, contentType = 'application/json',
@@ -26,9 +27,9 @@ function request({ method = 'POST', origin = ALLOWED_ORIGIN, contentType = 'appl
 function harness(overrides = {}, allowedOrigin = ALLOWED_ORIGIN) {
   const calls = [];
   const authService = {
-    login: async credentials => { calls.push(['login', credentials]); return { token: TOKEN, expiresAt: EXPIRES_AT }; },
-    session: async token => { calls.push(['session', token]); return token ? { authenticated: true, expiresAt: EXPIRES_AT } : null; },
-    logout: async token => { calls.push(['logout', token]); },
+    login: async credentials => { calls.push(['login', credentials]); return { token: TOKEN, pageKey: PAGE_KEY, expiresAt: EXPIRES_AT }; },
+    session: async (token, pageKey) => { calls.push(['session', token, pageKey]); return token ? { authenticated: true, expiresAt: EXPIRES_AT } : null; },
+    logout: async (...args) => { calls.push(['logout', ...args]); },
     ...overrides,
   };
   return { calls, handlers: createHttpHandlers({ authService, allowedOrigin }) };
@@ -51,9 +52,10 @@ test('login sets a host-only secure session cookie and never returns its token i
   const { handlers, calls } = harness();
   const result = await handlers.login(request());
   assert.equal(result.status, 200);
-  assert.deepEqual(result.jsonBody, { authenticated: true, expiresAt: EXPIRES_AT });
-  assert.equal(result.headers['Set-Cookie'], `${COOKIE}=${TOKEN}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=900`);
+  assert.deepEqual(result.jsonBody, { authenticated: true, pageKey: PAGE_KEY, expiresAt: EXPIRES_AT });
+  assert.equal(result.headers['Set-Cookie'], `${COOKIE}=${TOKEN}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=600`);
   assert.ok(!JSON.stringify(result.jsonBody).includes(TOKEN));
+  assert.ok(!result.headers['Set-Cookie'].includes(PAGE_KEY));
   assertPrivate(result);
   assert.deepEqual(calls, [['login', CREDENTIALS]]);
 });
@@ -173,7 +175,8 @@ test('ambiguous and noncanonical session cookies cannot reach authentication', a
     for (const operation of ['login', 'session', 'logout']) {
       const { handlers, calls } = harness();
       assertError(await handlers[operation](request({ method: operation === 'session' ? 'GET' : 'POST',
-        json: operation === 'logout' ? {} : CREDENTIALS, headers: { cookie } })), 400);
+        json: operation === 'logout' ? {} : CREDENTIALS,
+        headers: { cookie, ...(operation === 'session' ? { 'X-Console-Page-Key': PAGE_KEY } : {}) } })), 400);
       assert.deepEqual(calls, []);
     }
   }
@@ -182,12 +185,47 @@ test('ambiguous and noncanonical session cookies cannot reach authentication', a
 test('session checks the service and returns no-store authentication state without extending the cookie', async () => {
   const { handlers, calls } = harness();
   const result = await handlers.session(request({ method: 'GET', origin: null,
-    headers: { cookie: `unrelated=value; ${COOKIE}=${TOKEN}; another=value` } }));
+    headers: { cookie: `unrelated=value; ${COOKIE}=${TOKEN}; another=value`, 'X-Console-Page-Key': PAGE_KEY } }));
   assert.equal(result.status, 200);
   assert.deepEqual(result.jsonBody, { authenticated: true, expiresAt: EXPIRES_AT });
   assertPrivate(result);
   assert.equal(result.headers['Set-Cookie'], undefined);
-  assert.deepEqual(calls, [['session', TOKEN]]);
+  assert.deepEqual(calls, [['session', TOKEN, PAGE_KEY]]);
+});
+
+test('a cookie alone cannot unlock a page even when the readiness check accepts its session', async () => {
+  const { handlers, calls } = harness();
+  const result = await handlers.session(request({ method: 'GET', origin: null,
+    headers: { cookie: `${COOKIE}=${TOKEN}` } }));
+  assert.equal(result.status, 401);
+  assert.deepEqual(result.jsonBody, { authenticated: false });
+  assertPrivate(result);
+  assert.deepEqual(calls, [['session', TOKEN, null]]);
+});
+
+test('malformed page keys cannot reach session authentication', async () => {
+  for (const pageKey of ['', 'short', `${PAGE_KEY}=`, `${'A'.repeat(42)}B`,
+    'a'.repeat(44), `${PAGE_KEY}, ${PAGE_KEY}`, '+'.repeat(43)]) {
+    const { handlers, calls } = harness();
+    assertError(await handlers.session(request({ method: 'GET', headers: {
+      cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Page-Key': pageKey,
+    } })), 400);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('session responses never disclose a page key returned by an authentication service', async () => {
+  const { handlers } = harness({ session: async (token, pageKey) => {
+    assert.equal(token, TOKEN);
+    assert.equal(pageKey, PAGE_KEY);
+    return { authenticated: true, expiresAt: EXPIRES_AT, pageKey: PAGE_KEY };
+  } });
+  const response = await handlers.session(request({ method: 'GET', headers: {
+    cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Page-Key': PAGE_KEY,
+  } }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.jsonBody, { authenticated: true, expiresAt: EXPIRES_AT });
+  assert.ok(!JSON.stringify(response).includes(PAGE_KEY));
 });
 
 test('a missing cookie still checks account readiness before returning unauthenticated', async () => {
@@ -196,22 +234,23 @@ test('a missing cookie still checks account readiness before returning unauthent
   assert.equal(result.status, 401);
   assert.deepEqual(result.jsonBody, { authenticated: false });
   assertPrivate(result);
-  assert.deepEqual(calls, [['session', null]]);
+  assert.deepEqual(calls, [['session', null, null]]);
   for (const condition of ['unprovisioned', 'disabled', 'invalid persisted state', 'expired storage SAS']) {
-    const unavailable = harness({ session: async token => {
+    const unavailable = harness({ session: async (token, pageKey) => {
       assert.equal(token, null);
+      assert.equal(pageKey, null);
       throw new Error(condition);
     } });
     assertError(await unavailable.handlers.session(request({ method: 'GET', origin: null })), 503, 'auth_unavailable');
   }
 });
 
-test('an unknown or expired session clears its cookie', async () => {
+test('a late unknown or expired session denial cannot clear a newer login cookie', async () => {
   const { handlers } = harness({ session: async () => null });
-  const result = await handlers.session(request({ method: 'GET', headers: { cookie: `${COOKIE}=${TOKEN}` } }));
+  const result = await handlers.session(request({ method: 'GET', headers: { cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Page-Key': PAGE_KEY } }));
   assert.equal(result.status, 401);
   assert.deepEqual(result.jsonBody, { authenticated: false });
-  assert.equal(result.headers['Set-Cookie'], `${COOKIE}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  assert.equal(result.headers['Set-Cookie'], undefined);
   assertPrivate(result);
 });
 
@@ -236,9 +275,67 @@ test('anonymous logout checks cannot authenticate or change account sessions', a
   assert.deepEqual(calls, []);
 });
 
+test('automatic relock supplies its old page key and never clears a newer cookie', async () => {
+  const { handlers, calls } = harness();
+  const response = await handlers.logout(request({ json: {}, headers: {
+    cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Relock': '1', 'X-Console-Page-Key': PAGE_KEY,
+  } }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.jsonBody, { authenticated: false });
+  assert.equal(response.headers['Set-Cookie'], undefined);
+  assertPrivate(response);
+  assert.deepEqual(calls, [['logout', TOKEN, PAGE_KEY]]);
+
+  // A delayed request can carry the browser's newer cookie with an old page
+  // key. The service rejects that binding; the reply must leave that cookie.
+  const newerToken = Buffer.alloc(32, 44).toString('base64url');
+  const stale = harness({ logout: async (token, pageKey) => {
+    assert.equal(token, newerToken);
+    assert.equal(pageKey, PAGE_KEY);
+    return null;
+  } });
+  const late = await stale.handlers.logout(request({ json: {}, headers: {
+    cookie: `${COOKIE}=${newerToken}`, 'X-Console-Relock': '1', 'X-Console-Page-Key': PAGE_KEY,
+  } }));
+  assert.equal(late.status, 200);
+  assert.deepEqual(late.jsonBody, { authenticated: false });
+  assert.equal(late.headers['Set-Cookie'], undefined);
+});
+
+test('automatic relock requires a canonical page key and exact relock marker before revocation', async () => {
+  for (const headers of [
+    { 'X-Console-Relock': '1' },
+    { 'X-Console-Relock': '1', 'X-Console-Page-Key': '' },
+    { 'X-Console-Relock': '1', 'X-Console-Page-Key': 'short' },
+    { 'X-Console-Relock': '1', 'X-Console-Page-Key': `${PAGE_KEY}=` },
+    { 'X-Console-Relock': '1', 'X-Console-Page-Key': `${'A'.repeat(42)}B` },
+    ...['', '0', 'true', '1, 1'].map(marker => ({
+      'X-Console-Relock': marker, 'X-Console-Page-Key': PAGE_KEY,
+    })),
+  ]) {
+    const { handlers, calls } = harness();
+    assertError(await handlers.logout(request({ json: {}, headers: {
+      cookie: `${COOKIE}=${TOKEN}`, ...headers,
+    } })), 400);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('automatic relock checks origin before inspecting its page proof', async () => {
+  const { handlers, calls } = harness();
+  assertError(await handlers.logout(request({ json: {}, origin: 'https://attacker.example', headers: {
+    cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Relock': 'invalid', 'X-Console-Page-Key': 'invalid',
+  } })), 403, 'origin_forbidden');
+  assert.deepEqual(calls, []);
+});
+
 test('logout storage failure does not pretend to revoke a session', async () => {
-  const { handlers } = harness({ logout: async () => { throw new Error('secret storage URL'); } });
-  assertError(await handlers.logout(request({ json: {}, headers: { cookie: `${COOKIE}=${TOKEN}` } })), 503, 'auth_unavailable');
+  for (const headers of [{}, { 'X-Console-Relock': '1', 'X-Console-Page-Key': PAGE_KEY }]) {
+    const { handlers } = harness({ logout: async () => { throw new Error('secret storage URL'); } });
+    assertError(await handlers.logout(request({ json: {}, headers: {
+      cookie: `${COOKIE}=${TOKEN}`, ...headers,
+    } })), 503, 'auth_unavailable');
+  }
 });
 
 test('only documented authentication errors are exposed without secret messages or causes', async () => {
@@ -272,13 +369,17 @@ test('missing or changed canonical-origin configuration fails closed for every e
 });
 
 test('invalid authentication service results fail closed before a session cookie is issued', async () => {
-  for (const result of [null, { token: TOKEN, expiresAt: 'later' }, { token: 'short', expiresAt: EXPIRES_AT },
-    { token: `${'A'.repeat(42)}B`, expiresAt: EXPIRES_AT }]) {
+  const valid = { token: TOKEN, pageKey: PAGE_KEY, expiresAt: EXPIRES_AT };
+  for (const result of [null, { token: TOKEN, expiresAt: EXPIRES_AT },
+    { ...valid, expiresAt: 'later' }, { ...valid, token: 'short' },
+    { ...valid, token: `${'A'.repeat(42)}B` }, { ...valid, pageKey: null },
+    { ...valid, pageKey: 'short' }, { ...valid, pageKey: `${PAGE_KEY}=` },
+    { ...valid, pageKey: `${'A'.repeat(42)}B` }]) {
     const { handlers } = harness({ login: async () => result });
     assertError(await handlers.login(request()), 503, 'auth_unavailable');
   }
   for (const result of [{ authenticated: false, expiresAt: EXPIRES_AT }, { authenticated: true, expiresAt: NaN }]) {
     const { handlers } = harness({ session: async () => result });
-    assertError(await handlers.session(request({ method: 'GET', headers: { cookie: `${COOKIE}=${TOKEN}` } })), 503, 'auth_unavailable');
+    assertError(await handlers.session(request({ method: 'GET', headers: { cookie: `${COOKIE}=${TOKEN}`, 'X-Console-Page-Key': PAGE_KEY } })), 503, 'auth_unavailable');
   }
 });

@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'no
 import { promisify } from 'node:util';
 
 const deriveKey = promisify(scrypt);
-const SESSION_LIFETIME = 15 * 60 * 1000;
+const SESSION_LIFETIME = 10 * 60 * 1000;
+const LEGACY_SESSION_LIFETIME = 15 * 60 * 1000;
 const LOCK_LIFETIME = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
 const MAX_ACTIVE_KDFS = 4;
@@ -88,10 +89,12 @@ function validate(state) {
   const passwordHash = bytes(state.account.password.hash, 32);
   const seen = new Set();
   for (const session of state.sessions) {
-    if (!record(session, ['hash', 'createdAt', 'expiresAt']) ||
+    const bound = session && Object.hasOwn(session, 'pageHash');
+    if (!record(session, bound ? ['hash', 'pageHash', 'createdAt', 'expiresAt'] : ['hash', 'createdAt', 'expiresAt']) ||
         !timestamp(session.createdAt) || !timestamp(session.expiresAt) ||
-        session.expiresAt - session.createdAt !== SESSION_LIFETIME || seen.has(session.hash)) unavailable();
+        session.expiresAt - session.createdAt !== (bound ? SESSION_LIFETIME : LEGACY_SESSION_LIFETIME) || seen.has(session.hash)) unavailable();
     bytes(session.hash, 32);
+    if (bound) bytes(session.pageHash, 32);
     seen.add(session.hash);
   }
   if (!state.account.enabled) unavailable();
@@ -117,11 +120,16 @@ function tokenDigest(token) {
   if (decoded.length !== 32 || decoded.toString('base64url') !== token) return null;
   return digest(token);
 }
-function activeSession(state, hash, stamp) {
-  if (hash === null) return null;
+function activeSession(state, hash, stamp, pageHash) {
+  if (hash === null || pageHash === null) return null;
   let found = null;
   for (const session of state.sessions) {
-    if (timingSafeEqual(hash, Buffer.from(session.hash, 'base64url')) &&
+    const cookieMatches = timingSafeEqual(hash, Buffer.from(session.hash, 'base64url'));
+    // Undefined is used only for explicit cookie-only revocation. Protected
+    // reads always supply a digest (or null), and cannot accept legacy sessions.
+    const pageMatches = pageHash === undefined || typeof session.pageHash === 'string' &&
+      timingSafeEqual(pageHash, Buffer.from(session.pageHash, 'base64url'));
+    if (cookieMatches && pageMatches &&
         session.createdAt <= stamp && session.expiresAt > stamp) found = session;
   }
   return found;
@@ -173,7 +181,9 @@ export function createAuthService({ store, now = () => Date.now() }) {
         candidatePassword.fill(0);
         const matches = identifier !== null && passwordValid && identifierMatches && passwordMatches;
         const token = matches ? randomBytes(32).toString('base64url') : null;
+        const pageKey = matches ? randomBytes(32).toString('base64url') : null;
         const hash = token === null ? null : digest(token).toString('base64url');
+        const pageHash = pageKey === null ? null : digest(pageKey).toString('base64url');
 
         const result = await store.update(current => {
           validate(current);
@@ -195,19 +205,19 @@ export function createAuthService({ store, now = () => Date.now() }) {
             };
           }
           const expiresAt = stamp + SESSION_LIFETIME;
-          const sessions = current.sessions.filter(session => session.expiresAt > stamp);
-          sessions.push({ hash, createdAt: stamp, expiresAt });
+          const sessions = current.sessions.filter(session => typeof session.pageHash === 'string' && session.expiresAt > stamp);
+          sessions.push({ hash, pageHash, createdAt: stamp, expiresAt });
           return {
             state: appendAudit({ ...current, security: { failedAttempts: 0, lockedUntil: 0 }, sessions: sessions.slice(-3) }, stamp, 'login_succeeded'),
             result: { authenticated: true, expiresAt },
           };
         });
         if (!result.authenticated) fail(result.locked ? 429 : 401, result.locked ? 'account_locked' : 'invalid_credentials');
-        return { token, expiresAt: result.expiresAt };
+        return { token, pageKey, expiresAt: result.expiresAt };
       });
     },
 
-    session(token) {
+    session(token, pageKey) {
       return guarded(async () => {
         const { state } = validate(await store.read());
         const stamp = time();
@@ -216,32 +226,37 @@ export function createAuthService({ store, now = () => Date.now() }) {
           if (state.security.lockedUntil > stamp) fail(429, 'account_locked');
           return null;
         }
-        const active = activeSession(state, hash, stamp);
+        const active = activeSession(state, hash, stamp, tokenDigest(pageKey));
         const found = active ? { authenticated: true, expiresAt: active.expiresAt } : null;
         if (found === null && state.security.lockedUntil > stamp) fail(429, 'account_locked');
         return found;
       });
     },
 
-    logout(token) {
+    logout(token, pageKey) {
       return guarded(async () => {
         const hash = tokenDigest(token);
+        const pageHash = pageKey === undefined ? undefined : tokenDigest(pageKey);
         await store.update(current => {
           validate(current);
           const stamp = time();
-          const active = activeSession(current, hash, stamp);
-          const sessions = hash === null ? current.sessions : current.sessions.filter(session =>
-            !timingSafeEqual(hash, Buffer.from(session.hash, 'base64url')));
+          const active = activeSession(current, hash, stamp, pageHash);
+          const sessions = hash === null || pageHash === null ? current.sessions : current.sessions.filter(session => {
+            const cookieMatches = timingSafeEqual(hash, Buffer.from(session.hash, 'base64url'));
+            const pageMatches = pageHash === undefined || typeof session.pageHash === 'string' &&
+              timingSafeEqual(pageHash, Buffer.from(session.pageHash, 'base64url'));
+            return !(cookieMatches && pageMatches);
+          });
           const next = { ...current, sessions };
           return { state: active ? appendAudit(next, stamp, 'logout') : next, result: undefined };
         });
       });
     },
 
-    logs(token) {
+    logs(token, pageKey) {
       return guarded(async () => {
         const { state } = validate(await store.read());
-        if (!activeSession(state, tokenDigest(token), time())) return null;
+        if (!activeSession(state, tokenDigest(token), time(), tokenDigest(pageKey))) return null;
         const audit = state.audit;
         return { startedAt: audit?.startedAt ?? null, totalFailedLogins: audit?.totalFailedLogins ?? 0,
           consecutiveFailedLogins: state.security.failedAttempts, lastFailedAt: audit?.lastFailedAt ?? null,
@@ -249,7 +264,7 @@ export function createAuthService({ store, now = () => Date.now() }) {
       });
     },
 
-    recordControl(token, input) {
+    recordControl(token, input, pageKey) {
       return guarded(async () => {
         if (!record(input, ['action', 'outcome', 'resolution']) ||
             !['shutdown', 'reopen'].includes(input.action) ||
@@ -260,7 +275,7 @@ export function createAuthService({ store, now = () => Date.now() }) {
         return store.update(current => {
           validate(current);
           const stamp = time();
-          if (!activeSession(current, hash, stamp)) return { state: current, result: null };
+          if (!activeSession(current, hash, stamp, tokenDigest(pageKey))) return { state: current, result: null };
           return { state: appendAudit(current, stamp, `${input.action}_${input.outcome}`, input.resolution), result: true };
         });
       });

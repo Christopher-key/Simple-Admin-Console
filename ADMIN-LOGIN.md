@@ -103,8 +103,14 @@ or private setup output when reporting an error.
   deliberately lock this admin account; Cloud Shell recovery stays independent.
 - Opaque random session credentials, stored server-side only as SHA-256 hashes.
   Cookies are `Secure`, `HttpOnly`, `SameSite=Strict` and use the `__Host-` prefix.
-- Absolute 15-minute sessions; signing in does not create a persistent browser
-  token. At most three sessions can be active for the same administrator.
+  Protected requests also require a separate random page key issued only after
+  credential sign-in. Only its hash is persisted on the server; the raw key stays
+  in the current page's memory and is excluded from logs and browser storage.
+- Fixed **10-minute unlock limit**, matching Simple Budget's unlock lease.
+  Activity and status checks do not extend it. Refresh, navigation, tab hiding,
+  loss of browser focus and page freezing clear the page key and require a fresh
+  sign-in. A cookie alone cannot restore access. At most three sessions can be
+  active for the same administrator.
 - Every write checks the exact origin; no cross-origin access is enabled. Blob
   writes compare versions so concurrent failures/resets do not overwrite each
   other. Storage failures deny access.
@@ -175,3 +181,25 @@ The signed-in [Logs screen](ADMIN-LOGS.md) retains a failed-sign-in total from
 tracking start and the latest 100 events. It upgrades existing account records
 automatically and requires no additional Azure setup. Use the current private
 recovery script to preserve valid log metadata when resetting credentials.
+
+## Automatic relocking
+
+Relocking immediately clears the displayed controls, logs, temporary password
+and page key. It invalidates in-flight responses so they cannot unlock the page
+again. A best-effort keepalive logout then revokes that page's server session.
+Automatic revocation is bound to its old page key and does not clear cookies in
+the reply; protected-request denials also leave cookies unchanged, so late
+responses cannot erase a newer sign-in. If the network is
+unavailable, the local lock still applies; the server's ten-minute expiry remains
+the backstop. Reloading requires credentials even if revocation was not delivered.
+
+Safari and other browsers control when focus/visibility events and app-switcher
+snapshots occur. A website cannot guarantee that it locks before every operating
+system preview is captured. An already accepted shutdown/reopen may finish after
+the page locks; it is never automatically repeated. Sign in and refresh service
+status before deciding whether another manual action is needed.
+
+Existing accounts and log history require no reenrollment. Old cookie-only
+sessions are recognized for cleanup but cannot authorize protected requests.
+After this schema upgrade, rollbacks must retain support for the new session
+fields; older API code will reject those records rather than grant access.

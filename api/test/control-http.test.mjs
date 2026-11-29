@@ -5,14 +5,16 @@ import functions from '../src/functions.cjs';
 import { ALLOWED_ORIGIN, createHttpHandlers } from '../src/http.mjs';
 
 const token = Buffer.alloc(32, 21).toString('base64url');
+const pageKey = Buffer.alloc(32, 23).toString('base64url');
 const version = { expectedGeneration: 2, expectedETag: '"v2"' };
 const result = { control: { locked: false, generation: 2, updatedAt: '2026-11-28T12:00:00.000Z',
   reason: 'recovery', review: 'remediated' }, runtime: { state: 'Running' }, etag: '"v2"' };
 function request(operation, { origin = ALLOWED_ORIGIN, cookie = `__Host-simple_admin_session=${token}`,
-  body = operation === 'reopen' ? { ...version, resolution: 'remediated' } : version, method } = {}) {
+  key = pageKey, body = operation === 'reopen' ? { ...version, resolution: 'remediated' } : version, method } = {}) {
   return new Request(ALLOWED_ORIGIN + '/api/console/budget', {
     method: method ?? (operation === 'budgetStatus' ? 'GET' : 'POST'),
     headers: { ...(origin === null ? {} : { Origin: origin }), ...(cookie ? { Cookie: cookie } : {}),
+      ...(key === null ? {} : { 'X-Console-Page-Key': key }),
       'Content-Type': 'application/json' },
     ...((method ?? (operation === 'budgetStatus' ? 'GET' : 'POST')) === 'GET' ? {} : { body: JSON.stringify(body) }),
   });
@@ -20,11 +22,11 @@ function request(operation, { origin = ALLOWED_ORIGIN, cookie = `__Host-simple_a
 function harness({ session, service } = {}) {
   const calls = [];
   const handlers = createHttpHandlers({ allowedOrigin: ALLOWED_ORIGIN,
-    authService: { login() {}, logout() {}, async recordControl(value, entry) {
-      calls.push(['audit', entry]); return value === token ? true : null;
-    }, async session(value) {
-      calls.push(['auth', value]);
-      return session ? session(value) : value === token ? { authenticated: true, expiresAt: Date.now() + 900000 } : null;
+    authService: { login() {}, logout() {}, async recordControl(value, entry, key) {
+      calls.push(['audit', entry, key]); return value === token && key === pageKey ? true : null;
+    }, async session(value, key) {
+      calls.push(['auth', value, key]);
+      return session ? session(value, key) : value === token && key === pageKey ? { authenticated: true, expiresAt: Date.now() + 600000 } : null;
     } },
     controlService: service === null ? undefined : {
       async status() { calls.push(['status']); return structuredClone(result); },
@@ -52,16 +54,39 @@ test('manual control endpoints authenticate durable sessions before any control 
       assert.deepEqual(response.jsonBody, { authenticated: false });
       assert.equal(calls.length, 1);
       assert.equal(calls[0][0], 'auth');
-      assert.match(response.headers['Set-Cookie'], /Max-Age=0/);
+      assert.equal(response.headers['Set-Cookie'], undefined);
+    }
+  }
+});
+test('cookie-only control replay is rejected before even a permissive session checker or control I/O', async () => {
+  for (const operation of ['budgetStatus', 'shutdown', 'reopen']) {
+    const { handlers, calls } = harness({ session: async () => ({ authenticated: true, expiresAt: Date.now() + 600000 }) });
+    const response = await handlers[operation](request(operation, { key: null }));
+    assert.equal(response.status, 401);
+    assert.deepEqual(response.jsonBody, { authenticated: false });
+    assert.equal(response.headers['Cache-Control'], 'no-store');
+    assert.deepEqual(calls, []);
+  }
+});
+test('malformed page proofs cannot reach authentication, audit, or control I/O', async () => {
+  for (const operation of ['budgetStatus', 'shutdown', 'reopen']) {
+    for (const key of ['', 'short', `${pageKey}=`, 'A'.repeat(42) + 'B', `${pageKey}, ${pageKey}`]) {
+      const { handlers, calls } = harness();
+      const response = await handlers[operation](request(operation, { key }));
+      error(response, 400, 'invalid_request');
+      assert.equal(response.headers['Set-Cookie'], undefined);
+      assert.deepEqual(calls, []);
     }
   }
 });
 test('manual actions require canonical Origin and method before authentication or control I/O', async () => {
   for (const operation of ['shutdown', 'reopen']) {
     for (const origin of [null, 'null', 'https://foreign.example', ALLOWED_ORIGIN + '/']) {
-      const { handlers, calls } = harness();
-      error(await handlers[operation](request(operation, { origin })), 403, 'origin_forbidden');
-      assert.deepEqual(calls, []);
+      for (const key of [pageKey, null, 'malformed']) {
+        const { handlers, calls } = harness();
+        error(await handlers[operation](request(operation, { origin, key })), 403, 'origin_forbidden');
+        assert.deepEqual(calls, []);
+      }
     }
     const { handlers, calls } = harness();
     error(await handlers[operation](request(operation, { method: 'GET' })), 405, 'invalid_request');
@@ -98,6 +123,8 @@ test('manual requests accept only a fresh version and explicit supported reopen 
   assert.deepEqual(calls.filter(call => call[0] === 'execute'), [
     ['execute', 'shutdown', version], ['execute', 'reopen', { ...version, resolution: 'remediated' }],
   ]);
+  assert.deepEqual(calls.filter(call => call[0] === 'auth'), [['auth', token, pageKey], ['auth', token, pageKey]]);
+  assert.ok(calls.filter(call => call[0] === 'audit').every(call => call[2] === pageKey));
 });
 test('status is projected to control metadata; private hashes and credentials never reach browser', async () => {
   const { handlers } = harness({ service: { async status() {

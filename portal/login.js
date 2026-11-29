@@ -52,20 +52,25 @@ const EVENT_LABELS = Object.freeze({
 });
 
 const REQUEST_TIMEOUT_MS = 10_000;
-const SESSION_LIFETIME_MS = 15 * 60_000;
+const SESSION_LIFETIME_MS = 10 * 60_000;
 const CLOCK_SKEW_ALLOWANCE_MS = 5 * 60_000;
+const PAGE_KEY_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const RELOCK_MESSAGE = "Console locked. Sign in again.";
+const ACTION_RELOCK_MESSAGE = "Console locked. A service action may still complete. Sign in again and refresh status before taking further action.";
 const SETUP_MESSAGE = "Administrator account setup is incomplete. Complete the private Azure Shell setup, then refresh this page.";
 const UNAVAILABLE_MESSAGE = "Administrator sign-in is temporarily unavailable. Ask your console operator to restore the sign-in service, then try again.";
 const INVALID_SESSION_MESSAGE = "The sign-in service returned an invalid or expired session. Check your device date and time, refresh this page, and sign in again.";
 
 let authenticated = false;
+// Only an explicit credential login may populate this page's in-memory proof.
+let pageKey = null;
 let signOutUnconfirmed = false;
 let pending = null;
 let requestGeneration = 0;
 let requestController = null;
 let expiryTimer = null;
-let revalidateRequested = false;
-let pageActive = true;
+let pageActive = document.visibilityState !== "hidden";
+let relockMessage = "";
 let settledAvailability = "unavailable";
 let budgetState = null;
 let budgetAction = null;
@@ -97,8 +102,7 @@ function availability(state) {
 
 function render() {
   const busy = pending !== null;
-  // Keep the layout steady during session rechecks; access still uses authenticated.
-  const unlockedLayout = authenticated || (pending === "session" && loginLayout.classList.contains("is-unlocked"));
+  const unlockedLayout = authenticated;
   introPanel.hidden = unlockedLayout;
   loginLayout.classList.toggle("is-unlocked", unlockedLayout);
   form.hidden = authenticated || signOutUnconfirmed;
@@ -144,6 +148,9 @@ function clearExpiry() {
 
 function clearSession() {
   authenticated = false;
+  pageKey = null;
+  password.value = "";
+  hidePassword();
   clearBudget();
   clearLogs();
   selectedView = "controls";
@@ -155,15 +162,44 @@ function invalidateRequest() {
   requestController?.abort();
   requestController = null;
   pending = null;
-  revalidateRequested = false;
   budgetRefreshRequested = false;
   logsRefreshRequested = false;
 }
 
-// Only a fresh, valid server response can establish the signed-in view.
-function acceptSession(data) {
+function revokePage(key) {
+  if (!key) return;
+  // This response never changes UI state. The server binds revocation to the
+  // old proof and does not clear cookies, so a later login remains independent.
+  void fetch("/api/console/logout", {
+    method: "POST", credentials: "same-origin", mode: "same-origin",
+    referrerPolicy: "strict-origin", cache: "no-store", redirect: "error", keepalive: true,
+    headers: { Accept: "application/json", "Content-Type": "application/json",
+      "X-Console-Relock": "1", "X-Console-Page-Key": key },
+    body: "{}"
+  }).catch(() => {});
+}
+
+function relock(message = RELOCK_MESSAGE) {
+  const key = pageKey;
+  const actionPending = pending === "budget-shutdown" || pending === "budget-reopen";
+  invalidateRequest();
+  clearSession();
+  signOutUnconfirmed = false;
+  form.reset();
+  hidePassword();
+  // Duplicate lifecycle events and readiness checks must retain this warning.
+  relockMessage = actionPending || relockMessage === ACTION_RELOCK_MESSAGE ? ACTION_RELOCK_MESSAGE : message;
+  availability(settledAvailability);
+  notice(relockMessage);
+  render();
+  revokePage(key);
+}
+
+// Session/readiness replies cannot establish access or extend this fixed lease.
+function acceptLogin(data) {
   const now = Date.now();
   if (data?.authenticated !== true || !Number.isSafeInteger(data.expiresAt)
+      || typeof data.pageKey !== "string" || !PAGE_KEY_PATTERN.test(data.pageKey)
       || data.expiresAt <= now
       || data.expiresAt > now + SESSION_LIFETIME_MS + CLOCK_SKEW_ALLOWANCE_MS) {
     return false;
@@ -171,23 +207,21 @@ function acceptSession(data) {
 
   clearExpiry();
   authenticated = true;
+  pageKey = data.pageKey;
+  relockMessage = "";
   signOutUnconfirmed = false;
   budgetRefreshRequested = selectedView === "controls";
   logsRefreshRequested = selectedView === "logs";
   form.reset();
   hidePassword();
-  // A slow client clock must never extend the local view beyond 15 minutes.
+  // Readiness checks and activity never restart this timer.
   expiryTimer = window.setTimeout(() => {
-    invalidateRequest();
-    clearSession();
-    availability(settledAvailability);
-    notice("Your session has ended. Sign in again.");
-    render();
+    relock("Your session has ended. Sign in again.");
   }, Math.min(data.expiresAt - now, SESSION_LIFETIME_MS));
   return true;
 }
 
-async function request(kind, path, method, body, handleResponse, handleFailure) {
+async function request(kind, path, method, body, handleResponse, handleFailure, key = pageKey) {
   const generation = ++requestGeneration;
   requestController?.abort();
   const controller = new AbortController();
@@ -201,6 +235,7 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
 
   try {
     const headers = { Accept: "application/json" };
+    if (key) headers["X-Console-Page-Key"] = key;
     if (method === "POST") headers["Content-Type"] = "application/json";
     const response = await fetch(path, {
       method,
@@ -238,10 +273,7 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
       requestController = null;
       pending = null;
       render();
-      if (revalidateRequested) {
-        revalidateRequested = false;
-        checkSession();
-      } else if (logsRefreshRequested && authenticated) {
+      if (logsRefreshRequested && authenticated) {
         logsRefreshRequested = false;
         loadLogs();
       } else if (budgetRefreshRequested && authenticated) {
@@ -278,31 +310,29 @@ function responseErrorMessage(status, data, fallback) {
 }
 
 function checkSession() {
-  if (!pageActive || document.visibilityState === "hidden") return;
-  if (pending !== null) {
-    if (pending !== "session") revalidateRequested = true;
-    return;
-  }
+  if (!pageActive || document.visibilityState === "hidden" || authenticated || pending !== null) return;
 
   authenticated = false;
   clearBudget();
   clearLogs();
-  notice("Checking your session…");
+  notice(relockMessage || "Checking sign-in availability…");
   request("session", "/api/console/session", "GET", undefined, (status, data) => {
-    if (status === 200 && !signOutUnconfirmed && acceptSession(data)) {
-      notice();
+    clearSession();
+    if (relockMessage === ACTION_RELOCK_MESSAGE) {
+      notice(relockMessage);
       return;
     }
-    clearSession();
     if (status === 401 && isUnauthenticatedResponse(data)) {
       const signedOut = signOutUnconfirmed;
       signOutUnconfirmed = false;
-      notice(signedOut ? "You’re signed out." : "");
+      notice(signedOut ? "You’re signed out." : relockMessage);
     } else if (status === 429) {
       availability("locked");
       notice("Sign-in is temporarily locked. Try again later.", true);
     } else if (status === 200 && signOutUnconfirmed && data?.authenticated === true) {
       notice("Sign-out could not be confirmed. Try again.", true);
+    } else if (status === 200) {
+      notice(relockMessage);
     } else {
       availability("unavailable");
       notice(responseErrorMessage(status, data, status === 200
@@ -310,8 +340,8 @@ function checkSession() {
     }
   }, () => {
     clearSession();
-    notice("Unable to reach the sign-in service. Try again.", true);
-  });
+    notice(relockMessage === ACTION_RELOCK_MESSAGE ? relockMessage : "Unable to reach the sign-in service. Try again.", true);
+  }, null);
 }
 
 function logsNotice(message = "", isError = false) {
@@ -576,14 +606,13 @@ form.addEventListener("submit", (event) => {
     return;
   }
 
+  const credentials = { identifier: identifier.value.trim(), password: password.value };
   clearSession();
   signOutUnconfirmed = false;
+  relockMessage = "";
   notice("Signing in…");
-  request("login", "/api/console/login", "POST", {
-    identifier: identifier.value.trim(),
-    password: password.value
-  }, (status, data) => {
-    if (status === 200 && acceptSession(data)) {
+  request("login", "/api/console/login", "POST", credentials, (status, data) => {
+    if (status === 200 && acceptLogin(data)) {
       notice();
       return;
     }
@@ -606,7 +635,9 @@ form.addEventListener("submit", (event) => {
 
 signOutButton.addEventListener("click", () => {
   if (pending !== null || !pageActive) return;
+  const key = pageKey;
   clearSession();
+  relockMessage = "";
   signOutUnconfirmed = true;
   form.reset();
   hidePassword();
@@ -621,29 +652,34 @@ signOutButton.addEventListener("click", () => {
     }
   }, () => {
     notice("Sign-out could not be confirmed. Try again.", true);
-  });
+  }, key);
 });
 
-window.addEventListener("focus", checkSession);
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") checkSession();
-});
-
-// Clear temporary fields and invalidate in-flight responses on navigation.
-window.addEventListener("pagehide", () => {
+function suspendPage() {
   pageActive = false;
-  invalidateRequest();
-  clearSession();
-  signOutUnconfirmed = false;
-  form.reset();
-  hidePassword();
-  notice();
-  render();
+  relock();
+}
+
+function resumePage() {
+  pageActive = document.visibilityState !== "hidden";
+  if (pageActive) checkSession();
+}
+
+window.addEventListener("blur", suspendPage);
+window.addEventListener("focus", resumePage);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") suspendPage();
+  else resumePage();
+});
+document.addEventListener("freeze", suspendPage);
+
+// pagehide runs before a page enters the back/forward cache.
+window.addEventListener("pagehide", suspendPage);
+
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) relock();
+  resumePage();
 });
 
-window.addEventListener("pageshow", () => {
-  pageActive = true;
-  checkSession();
-});
-
-checkSession();
+if (pageActive) checkSession();
+else relock();
