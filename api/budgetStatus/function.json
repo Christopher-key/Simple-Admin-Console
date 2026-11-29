@@ -1,0 +1,21 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "budgetStatus",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "methods": [
+        "get"
+      ],
+      "route": "console/budget"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

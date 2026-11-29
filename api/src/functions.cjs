@@ -1,5 +1,5 @@
 const BODY_LIMIT = 4 * 1024;
-const OPERATIONS = ['login', 'session', 'logout'];
+const OPERATIONS = ['login', 'session', 'logout', 'budgetStatus', 'shutdown', 'reopen'];
 
 class InvalidRequest extends Error {
   constructor(status = 400) {
@@ -74,14 +74,18 @@ let productionAdapter;
 function runtime() {
   if (!productionAdapter) {
     productionAdapter = Promise.all([
-      import('./auth.mjs'), import('./http.mjs'), import('./storage.mjs'),
-    ]).then(([{ createAuthService }, { createHttpHandlers }, { createBlobStore }]) => {
+      import('./auth.mjs'), import('./http.mjs'), import('./storage.mjs'), import('./control.mjs'),
+    ]).then(([{ createAuthService }, { createHttpHandlers }, { createBlobStore }, { createProductionControlService }]) => {
       let handlers;
       try {
         const store = createBlobStore({ blobUrl: process.env.ADMIN_AUTH_BLOB_URL });
+        let controlService;
+        try { controlService = createProductionControlService(process.env); }
+        catch { /* A missing control connection must not break administrator login. */ }
         handlers = createHttpHandlers({
           authService: createAuthService({ store }),
           allowedOrigin: process.env.ADMIN_ALLOWED_ORIGIN,
+          controlService,
         });
       } catch {
         handlers = createHttpHandlers();

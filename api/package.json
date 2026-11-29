@@ -9,6 +9,6 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/auth.mjs && node --check src/http.mjs && node --check src/storage.mjs && node --check src/functions.cjs"
+    "check": "node --check src/auth.mjs && node --check src/http.mjs && node --check src/storage.mjs && node --check src/control.mjs && node --check src/functions.cjs"
   }
 }

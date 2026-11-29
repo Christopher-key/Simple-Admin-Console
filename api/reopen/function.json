@@ -1,0 +1,22 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "reopen",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "dataType": "binary",
+      "methods": [
+        "post"
+      ],
+      "route": "console/budget/reopen"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

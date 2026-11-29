@@ -22,12 +22,38 @@ let expiresAt = 0;
 let loginCalls = 0;
 let logoutCalls = 0;
 let redirectLogout = false;
+let staleNextAction = false;
+let abortNextAction = false;
+let controlReads = 0;
+const controlActions = [];
+let controlState = { control: { locked: false, generation: 1, updatedAt: new Date().toISOString(), reason: 'initialization', review: 'none' }, runtime: { state: 'Running' }, etag: '"control-1"' };
 const handlers = functions.createLegacyAdapter(createHttpHandlers({
   allowedOrigin: ALLOWED_ORIGIN,
   authService: {
     async login() { loginCalls++; active = true; expiresAt = Date.now() + 900000; return { token, expiresAt }; },
-    async session(value) { return active && value === token ? { authenticated: true, expiresAt } : null; },
+    async session(value) { return active && value === token && expiresAt > Date.now() ? { authenticated: true, expiresAt } : null; },
     async logout() { logoutCalls++; active = false; },
+  },
+  controlService: {
+    async status() { controlReads++; return structuredClone(controlState); },
+    async execute(action, input) {
+      controlActions.push({ action, ...input });
+      if (staleNextAction) {
+        staleNextAction = false;
+        throw { status: 409, code: 'stale_control' };
+      }
+      assert.equal(input.expectedGeneration, controlState.control.generation);
+      assert.equal(input.expectedETag, controlState.etag);
+      if (action === 'shutdown' && controlState.control.locked) {
+        controlState.runtime.state = 'Stopped';
+        return structuredClone(controlState);
+      }
+      const generation = controlState.control.generation + 1;
+      controlState = { control: { locked: action === 'shutdown', generation, updatedAt: new Date().toISOString(),
+        reason: action === 'shutdown' ? 'manual' : 'recovery', review: action === 'shutdown' ? 'pending' : input.resolution },
+        runtime: { state: action === 'shutdown' ? 'Stopped' : 'Running' }, etag: '"control-' + generation + '"' };
+      return structuredClone(controlState);
+    },
   },
 }));
 const routes = new Map();
@@ -35,6 +61,10 @@ for (const operation of ['login', 'session', 'logout']) {
   const metadata = JSON.parse(await readFile(root + 'api/' + operation + '/function.json', 'utf8'));
   routes.set('/api/' + metadata.bindings.find(binding => binding.type === 'httpTrigger').route, operation);
 }
+
+routes.set('/api/console/budget', 'budgetStatus');
+routes.set('/api/console/budget/shutdown', 'shutdown');
+routes.set('/api/console/budget/reopen', 'reopen');
 
 const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
 try {
@@ -98,6 +128,10 @@ try {
       assert.ok(operation, 'Frontend requested a deployed API route.');
       const headers = await request.allHeaders();
       if (request.method() === 'POST') posts.push({ operation, origin: headers.origin, referer: headers.referer, baseline: url.searchParams.has('bad_policy') });
+      if (['shutdown', 'reopen'].includes(operation) && abortNextAction) {
+        abortNextAction = false;
+        return route.abort();
+      }
       if (operation === 'logout' && redirectLogout) {
         return route.fulfill({ status: 302, headers: { Location: ALLOWED_ORIGIN + '/redirect-target' }, body: '' });
       }
@@ -117,6 +151,9 @@ try {
   const page = await context.newPage();
   await page.goto(ALLOWED_ORIGIN + '/private-operator-page?private=synthetic-do-not-transmit');
   await page.waitForFunction(() => document.querySelector('#sign-in-status').dataset.state === 'available');
+  assert.equal(await page.locator('#budget-controls').isVisible(), false);
+  assert.equal(controlReads, 0);
+  assert.equal(controlActions.length, 0);
 
   await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
   await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
@@ -124,6 +161,70 @@ try {
   await page.getByRole('heading', { name: 'You’re signed in' }).waitFor();
   assert.equal(loginCalls, 1);
   assert.equal(await page.locator('#admin-password').inputValue(), '');
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
+  assert.equal(await page.locator('#budget-status').getAttribute('data-state'), 'open');
+  assert.ok(controlReads >= 1);
+  assert.equal(controlActions.length, 0);
+
+  // Preparing/cancelling controls is local UI only; no mutation precedes confirmation.
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  await page.getByRole('heading', { name: 'Confirm shutdown', exact: true }).waitFor();
+  assert.equal(controlActions.length, 0);
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await page.locator('#budget-confirmation').isVisible(), false);
+  assert.equal(controlActions.length, 0);
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirm shutdown', exact: true }).click();
+  await page.getByText('Shutdown verified. Simple Budget is closed for Unscheduled Maintenance.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#budget-status').getAttribute('data-state'), 'shutdown');
+  assert.equal(controlActions.length, 1);
+
+  // Recovery requires an explicit reason and a fresh version after a conflict.
+  await page.getByRole('button', { name: 'Reopen', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: 'Confirm reopening', exact: true }).isEnabled(), false);
+  await page.getByLabel('Reason for reopening', { exact: true }).selectOption('false-positive');
+  staleNextAction = true;
+  await page.getByRole('button', { name: 'Confirm reopening', exact: true }).click();
+  await page.getByText('The service state changed. Refresh status and review it before trying again.', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Reopen', exact: true }).isEnabled(), false);
+  assert.equal(controlActions.length, 2);
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Shutdown', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Reopen', exact: true }).click();
+  await page.getByLabel('Reason for reopening', { exact: true }).selectOption('remediated');
+  await page.getByRole('button', { name: 'Confirm reopening', exact: true }).click();
+  await page.getByText('Reopening verified. Simple Budget is open.', { exact: true }).waitFor();
+  assert.equal(controlActions.length, 3);
+  assert.equal(controlActions.at(-1).resolution, 'remediated');
+
+  // An already-closed gate must still allow repairing an unconfirmed physical stop.
+  controlState = { control: { locked: true, generation: 4, updatedAt: new Date().toISOString(), reason: 'manual', review: 'pending' },
+    runtime: { state: 'Running' }, etag: '"control-4"' };
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.getByText('Maintenance gate closed. The Budget API stop has not been confirmed.', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Shutdown', exact: true }).isEnabled(), true);
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirm shutdown', exact: true }).click();
+  await page.getByText('Shutdown verified. Simple Budget is closed for Unscheduled Maintenance.', { exact: true }).waitFor();
+  assert.equal(controlState.control.generation, 4);
+  assert.equal(controlActions.length, 4);
+  assert.equal(await page.getByRole('button', { name: 'Shutdown', exact: true }).isEnabled(), false);
+  // Return the fixture to open so the lost-response check is independent of recovery.
+  controlState = { control: { locked: false, generation: 5, updatedAt: new Date().toISOString(), reason: 'recovery', review: 'remediated' },
+    runtime: { state: 'Running' }, etag: '"control-5"' };
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
+
+  // Lost responses cannot be presented as a successful action or auto-replayed.
+  abortNextAction = true;
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirm shutdown', exact: true }).click();
+  await page.getByText('The action result could not be confirmed. Refresh status before taking any further action.', { exact: true }).waitFor();
+  assert.equal(controlActions.length, 4);
+  assert.equal(await page.getByRole('button', { name: 'Shutdown', exact: true }).isEnabled(), false);
+  assert.equal(await page.locator('#sign-in-status').getAttribute('data-state'), 'available');
+  await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
 
   const policy = await page.evaluate(() => window.__observedApiPolicy);
   assert.deepEqual(policy, { mode: 'same-origin', credentials: 'same-origin', redirect: 'error', referrerPolicy: 'strict-origin' });
@@ -139,10 +240,23 @@ try {
   await page.getByText('Sign-out could not be confirmed. Try again.', { exact: true }).waitFor();
   assert.equal(redirectTargets, 0);
   assert.equal(logoutCalls, 0);
+  assert.equal(await page.locator('#budget-controls').isVisible(), false);
   redirectLogout = false;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.getByText('You’re signed out.', { exact: true }).waitFor();
   assert.equal(logoutCalls, 1);
+  assert.equal(await page.locator('#budget-controls').isVisible(), false);
+
+  await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
+  await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.locator('#budget-status-label').getByText('Open', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Shutdown', exact: true }).click();
+  expiresAt = Date.now() - 1;
+  await page.getByRole('button', { name: 'Confirm shutdown', exact: true }).click();
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#budget-controls').isVisible(), false);
+  assert.equal(controlActions.length, 4, 'Expired sessions never reach the control service.');
 
   for (const post of posts.filter(post => !post.baseline)) {
     assert.equal(post.origin, ALLOWED_ORIGIN);
@@ -150,7 +264,7 @@ try {
     assert.ok(!post.referer.includes('private-operator-page') && !post.referer.includes('synthetic-do-not-transmit'));
   }
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
-  console.log('Browser security regression passed: login/logout send canonical Origin and origin-only Referer; private URL paths/queries, redirects and foreign requests remain blocked.');
+  console.log('Browser security regression passed: manual controls require sign-in, confirmation, recovery reason and fresh state; uncertain writes are not replayed. Login and controls preserve canonical Origin, origin-only Referer, redirect denial and empty browser storage.');
 } finally {
   await browser.close();
 }

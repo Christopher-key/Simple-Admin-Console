@@ -111,3 +111,29 @@ input:disabled { color: #62736e; background: #f3f6f2; }
   .page-footer { flex-direction: column; gap: 6px; margin-top: 20px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+.service-card { margin-top: 20px; padding-top: 20px; border-top: 1px solid #d9e5d7; }
+.service-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.service-heading h3 { margin: 0; font-size: 19px; letter-spacing: -.4px; }
+.service-status { display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border: 1px solid #e1d5ae; border-radius: 20px; color: #775d18; background: #fff8df; font-size: 10px; font-weight: 650; }
+.service-status > span:first-child { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: #ad8217; }
+.service-status[data-state="open"] { color: #19533d; border-color: #b7d5bf; background: #e7f4e9; }
+.service-status[data-state="open"] > span:first-child { background: #23754d; }
+.service-status[data-state="shutdown"] { color: #953c35; border-color: #e6c6bf; background: #fceeea; }
+.service-status[data-state="shutdown"] > span:first-child { background: #b94137; }
+.service-description { margin: 13px 0 0; color: #475d50; font-size: 12px; }
+.service-note { color: var(--muted); font-size: 10px; }
+.text-button { border: 0; padding: 5px 0; color: #17614f; background: transparent; text-decoration: underline; text-underline-offset: 3px; font-size: 12px; }
+.service-actions { display: flex; gap: 10px; margin-top: 15px; }
+.control-button { flex: 1; min-height: 43px; padding: 9px 13px; border: 1px solid #1a5b47; border-radius: 8px; color: white; background: #17614f; font-size: 12px; font-weight: 650; }
+.control-button:hover { background: #114c3d; }
+.danger-button { border-color: #a53e34; background: #ae4137; }
+.danger-button:hover { background: #91332b; }
+.secondary-button { color: #425a4d; border-color: #b4c4b5; background: #fff; }
+.secondary-button:hover { background: #edf3ed; }
+.control-button:disabled, .text-button:disabled { cursor: not-allowed; opacity: .5; }
+.control-confirmation { margin-top: 17px; padding: 15px; border: 1px solid #d5c9ac; border-radius: 9px; background: #fffcf3; }
+.control-confirmation h4 { margin: 0; font-size: 14px; }
+.control-confirmation p { color: #5e604b; font-size: 12px; }
+select { width: 100%; min-height: 43px; padding: 9px; border: 1px solid #748b7a; border-radius: 8px; color: #203b34; background: white; font: inherit; font-size: 12px; }
+@media (max-width: 660px) { select { font-size: 16px; } }

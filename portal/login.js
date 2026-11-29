@@ -14,6 +14,21 @@ const title = document.querySelector("#login-title");
 const accessDescription = document.querySelector("#access-description");
 const signInStatus = document.querySelector("#sign-in-status");
 const statusLabel = document.querySelector("#status-label");
+const budgetControls = document.querySelector("#budget-controls");
+const budgetStatus = document.querySelector("#budget-status");
+const budgetStatusLabel = document.querySelector("#budget-status-label");
+const budgetDetail = document.querySelector("#budget-detail");
+const budgetRefresh = document.querySelector("#budget-refresh");
+const budgetShutdown = document.querySelector("#budget-shutdown");
+const budgetReopen = document.querySelector("#budget-reopen");
+const budgetConfirmation = document.querySelector("#budget-confirmation");
+const budgetConfirmTitle = document.querySelector("#budget-confirm-title");
+const budgetConfirmDescription = document.querySelector("#budget-confirm-description");
+const budgetResolutionField = document.querySelector("#budget-resolution-field");
+const budgetResolution = document.querySelector("#budget-resolution");
+const budgetConfirm = document.querySelector("#budget-confirm");
+const budgetCancel = document.querySelector("#budget-cancel");
+const budgetFeedback = document.querySelector("#budget-feedback");
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const SESSION_LIFETIME_MS = 15 * 60_000;
@@ -31,6 +46,9 @@ let expiryTimer = null;
 let revalidateRequested = false;
 let pageActive = true;
 let settledAvailability = "unavailable";
+let budgetState = null;
+let budgetAction = null;
+let budgetRefreshRequested = false;
 
 function hidePassword() {
   password.type = "password";
@@ -71,7 +89,7 @@ function render() {
   if (authenticated) {
     title.textContent = "You’re signed in";
     accessDescription.textContent = "Your administrator session is active.";
-    sessionDescription.textContent = "Service controls are not connected yet.";
+    sessionDescription.textContent = "Review the current service state before taking an action.";
   } else if (signOutUnconfirmed) {
     title.textContent = pending === "logout" ? "Signing out…" : "Confirm sign-out";
     accessDescription.textContent = pending === "logout"
@@ -83,6 +101,7 @@ function render() {
     title.textContent = "Administrator sign-in";
     accessDescription.textContent = "Sign in with your administrator account.";
   }
+  renderBudget();
 }
 
 function clearExpiry() {
@@ -92,6 +111,7 @@ function clearExpiry() {
 
 function clearSession() {
   authenticated = false;
+  clearBudget();
   clearExpiry();
 }
 
@@ -101,6 +121,7 @@ function invalidateRequest() {
   requestController = null;
   pending = null;
   revalidateRequested = false;
+  budgetRefreshRequested = false;
 }
 
 // Only a fresh, valid server response can establish the signed-in view.
@@ -115,6 +136,7 @@ function acceptSession(data) {
   clearExpiry();
   authenticated = true;
   signOutUnconfirmed = false;
+  budgetRefreshRequested = true;
   form.reset();
   hidePassword();
   // A slow client clock must never extend the local view beyond 15 minutes.
@@ -134,9 +156,10 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
   const controller = new AbortController();
   requestController = controller;
   pending = kind;
-  availability("checking");
+  const isControlRequest = kind.startsWith("budget-");
+  if (!isControlRequest) availability("checking");
   render();
-  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => controller.abort(), isControlRequest ? 45_000 : REQUEST_TIMEOUT_MS);
 
   try {
     const headers = { Accept: "application/json" };
@@ -162,13 +185,13 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
     }
     if (controller.signal.aborted) throw new Error("Request aborted");
     if (generation === requestGeneration && pageActive) {
-      availability(statusIsAvailable(response.status, data) ? "available"
+      if (!isControlRequest) availability(statusIsAvailable(response.status, data) ? "available"
         : response.status === 429 ? "locked" : "unavailable");
       handleResponse(response.status, data);
     }
   } catch {
     if (generation === requestGeneration && pageActive) {
-      availability("unavailable");
+      if (!isControlRequest) availability("unavailable");
       handleFailure();
     }
   } finally {
@@ -180,6 +203,9 @@ async function request(kind, path, method, body, handleResponse, handleFailure) 
       if (revalidateRequested) {
         revalidateRequested = false;
         checkSession();
+      } else if (budgetRefreshRequested && authenticated) {
+        budgetRefreshRequested = false;
+        loadBudgetStatus();
       }
     }
   }
@@ -218,6 +244,7 @@ function checkSession() {
   }
 
   authenticated = false;
+  clearBudget();
   notice("Checking your session…");
   request("session", "/api/console/session", "GET", undefined, (status, data) => {
     if (status === 200 && !signOutUnconfirmed && acceptSession(data)) {
@@ -244,6 +271,156 @@ function checkSession() {
     notice("Unable to reach the sign-in service. Try again.", true);
   });
 }
+
+function budgetNotice(message = "", isError = false) {
+  budgetFeedback.textContent = message;
+  budgetFeedback.hidden = message === "";
+  budgetFeedback.dataset.tone = isError ? "error" : "status";
+}
+
+function clearBudget() {
+  budgetState = null;
+  budgetAction = null;
+  budgetRefreshRequested = false;
+  budgetResolution.value = "";
+  budgetNotice();
+}
+
+function renderBudget() {
+  budgetControls.hidden = !authenticated;
+  const busy = pending !== null;
+  budgetControls.setAttribute("aria-busy", String(busy));
+  budgetRefresh.disabled = busy || !authenticated;
+  budgetShutdown.disabled = busy || !authenticated || !budgetState
+    || (budgetState.control.locked && budgetState.runtime.state === "Stopped");
+  budgetReopen.disabled = busy || !authenticated || !budgetState || !budgetState.control.locked;
+  budgetConfirmation.hidden = !authenticated || !budgetAction;
+  budgetConfirm.disabled = busy || !budgetState || (budgetAction === "reopen" && !budgetResolution.value);
+  budgetCancel.disabled = busy;
+  budgetResolution.disabled = busy;
+  if (!budgetState) {
+    budgetStatus.dataset.state = "checking";
+    budgetStatusLabel.textContent = pending === "budget-status" ? "Checking service" : "Status unavailable";
+    budgetDetail.textContent = pending === "budget-status" ? "Loading the current service state." : "Refresh the service status before taking an action.";
+    return;
+  }
+  const { control, runtime } = budgetState;
+  const needsReview = control.locked && control.reason === "verified-alert";
+  const open = !control.locked && runtime.state === "Running";
+  budgetStatus.dataset.state = needsReview ? "review" : open ? "open"
+    : control.locked || runtime.state === "Stopped" ? "shutdown" : "checking";
+  budgetStatusLabel.textContent = needsReview ? "Security Trigger Pending Review" : open ? "Open"
+    : control.locked || runtime.state === "Stopped" ? "Shutdown" : "Status unavailable";
+  budgetDetail.textContent = control.locked
+    ? runtime.state === "Stopped" ? "Maintenance gate closed; Budget API stopped."
+      : "Maintenance gate closed. The Budget API stop has not been confirmed."
+    : open ? "The maintenance gate is open and the Budget API is running."
+      : "The maintenance gate is open, but the Budget API is not confirmed running.";
+}
+
+function validBudgetState(data) {
+  return data && typeof data === "object" && typeof data.control?.locked === "boolean"
+    && Number.isSafeInteger(data.control.generation) && data.control.generation >= 1
+    && typeof data.control.updatedAt === "string" && data.control.updatedAt.endsWith("Z")
+    && Number.isFinite(Date.parse(data.control.updatedAt))
+    && ["initialization", "manual", "verified-alert", "recovery"].includes(data.control.reason)
+    && ["none", "pending", "confirmed", "false-positive", "remediated"].includes(data.control.review)
+    && ["Running", "Stopped", "Unknown"].includes(data.runtime?.state)
+    && typeof data.etag === "string" && /^"[\x21\x23-\x7e]{1,200}"$/.test(data.etag);
+}
+
+function controlError(status, data, wasAction = false) {
+  // An uncertain action is never replayed. Its result must be checked afresh.
+  budgetState = null;
+  budgetAction = null;
+  budgetResolution.value = "";
+  if (status === 401) {
+    clearSession();
+    notice("Your session has ended. Sign in again.");
+    return;
+  }
+  const message = data?.error === "control_not_configured"
+    ? "Manual service access needs private Azure setup. Your administrator sign-in is working."
+    : status === 409 ? "The service state changed. Refresh status and review it before trying again."
+      : data?.error === "stop_unconfirmed" ? "Shutdown was not fully confirmed. Refresh status and check the Budget API in Azure."
+        : data?.error === "recovery_failed" ? "Reopening was not verified. Emergency stop was requested; refresh status and review the service in Azure."
+          : status === 403 ? "The service action was blocked for this site address. Refresh the page and try again."
+            : wasAction ? "The action result could not be confirmed. Refresh status before taking any further action."
+              : "Service status is unavailable. Check the private Azure connection, then refresh status.";
+  budgetNotice(message, true);
+}
+
+function loadBudgetStatus() {
+  if (!authenticated || pending !== null || !pageActive) return;
+  budgetState = null;
+  budgetAction = null;
+  budgetResolution.value = "";
+  budgetNotice();
+  request("budget-status", "/api/console/budget", "GET", undefined, (status, data) => {
+    if (status === 200 && validBudgetState(data)) {
+      budgetState = data;
+      return;
+    }
+    controlError(status, data);
+  }, () => controlError(0, null));
+}
+
+function prepareBudgetAction(action) {
+  if (!authenticated || pending !== null || !budgetState || !pageActive) return;
+  if (action === "reopen" ? !budgetState.control.locked
+    : budgetState.control.locked && budgetState.runtime.state === "Stopped") return;
+  budgetAction = action;
+  budgetResolution.value = "";
+  budgetConfirmTitle.textContent = action === "shutdown" ? "Confirm shutdown" : "Confirm reopening";
+  budgetConfirmDescription.textContent = action === "shutdown"
+    ? "Close Simple Budget for Unscheduled Maintenance and stop its API. No budget records will be erased."
+    : "Reopen Simple Budget only after reviewing the incident. Choose why it is safe to restore service.";
+  budgetResolutionField.hidden = action !== "reopen";
+  budgetConfirm.textContent = action === "shutdown" ? "Confirm shutdown" : "Confirm reopening";
+  budgetConfirm.classList.toggle("danger-button", action === "shutdown");
+  budgetNotice();
+  render();
+  budgetConfirmTitle.focus();
+}
+
+budgetRefresh.addEventListener("click", loadBudgetStatus);
+budgetShutdown.addEventListener("click", () => prepareBudgetAction("shutdown"));
+budgetReopen.addEventListener("click", () => prepareBudgetAction("reopen"));
+budgetResolution.addEventListener("change", renderBudget);
+budgetCancel.addEventListener("click", () => {
+  if (pending !== null) return;
+  const action = budgetAction;
+  budgetAction = null;
+  budgetResolution.value = "";
+  render();
+  (action === "shutdown" ? budgetShutdown : budgetReopen).focus();
+});
+budgetConfirm.addEventListener("click", () => {
+  if (!authenticated || pending !== null || !budgetState || !budgetAction || !pageActive) return;
+  const action = budgetAction;
+  if (action === "reopen" && !["false-positive", "remediated"].includes(budgetResolution.value)) return;
+  const expectedGeneration = budgetState.control.generation;
+  const wasLocked = budgetState.control.locked;
+  const body = { expectedGeneration, expectedETag: budgetState.etag };
+  if (action === "reopen") body.resolution = budgetResolution.value;
+  budgetAction = null;
+  budgetResolution.value = "";
+  budgetState = null;
+  budgetNotice(action === "shutdown" ? "Requesting shutdown…" : "Requesting reopening…");
+  request("budget-" + action, "/api/console/budget/" + action, "POST", body, (status, data) => {
+    if (status === 200 && validBudgetState(data)
+        && (data.control.generation > expectedGeneration
+          || (action === "shutdown" && wasLocked && data.control.generation === expectedGeneration))
+        && data.control.locked === (action === "shutdown")
+        && data.runtime.state === (action === "shutdown" ? "Stopped" : "Running")) {
+      budgetState = data;
+      budgetNotice(action === "shutdown" ? "Shutdown verified. Simple Budget is closed for Unscheduled Maintenance."
+        : "Reopening verified. Simple Budget is open.");
+      return;
+    }
+    controlError(status, data, true);
+  }, () => controlError(0, null, true));
+});
 
 passwordToggle.hidden = false;
 document.querySelector("#script-unavailable").hidden = true;

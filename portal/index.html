@@ -26,7 +26,7 @@
           <div class="intro-content">
             <p class="eyebrow">Simple Admin Console</p>
             <h1 id="intro-title">A dedicated space<br>for service control.</h1>
-            <p class="intro-description">A separate sign-in for authorized administrators. Service controls will be connected in a later stage.</p>
+            <p class="intro-description">Manual service controls for authorized administrators. Budget records remain separate from this console.</p>
           </div>
 
           <div class="console-illustration" aria-hidden="true">
@@ -73,7 +73,30 @@
           </form>
 
           <div class="session-panel" id="session-panel" hidden>
-            <p id="session-description">Service controls are not connected yet.</p>
+            <p id="session-description">Your administrator session is active.</p>
+            <section class="service-card" id="budget-controls" aria-labelledby="budget-title" hidden>
+              <div class="service-heading"><h3 id="budget-title">Simple Budget</h3><span class="service-status" id="budget-status" data-state="checking" role="status" aria-live="polite"><span aria-hidden="true"></span><span id="budget-status-label">Checking service</span></span></div>
+              <p class="service-description" id="budget-detail">Loading the current service state.</p>
+              <p class="service-note">Manual controls only. No automatic shutdown triggers are enabled here.</p>
+              <button class="text-button" id="budget-refresh" type="button">Refresh status</button>
+              <div class="service-actions">
+                <button class="control-button danger-button" id="budget-shutdown" type="button" disabled>Shutdown</button>
+                <button class="control-button" id="budget-reopen" type="button" disabled>Reopen</button>
+              </div>
+              <section class="control-confirmation" id="budget-confirmation" aria-labelledby="budget-confirm-title" hidden>
+                <h4 id="budget-confirm-title" tabindex="-1">Confirm shutdown</h4>
+                <p id="budget-confirm-description"></p>
+                <div id="budget-resolution-field" hidden>
+                  <label for="budget-resolution">Reason for reopening</label>
+                  <select id="budget-resolution"><option value="">Choose a reason</option><option value="false-positive">False positive</option><option value="remediated">Issue resolved</option></select>
+                </div>
+                <div class="service-actions">
+                  <button class="control-button" id="budget-confirm" type="button">Confirm</button>
+                  <button class="control-button secondary-button" id="budget-cancel" type="button">Cancel</button>
+                </div>
+              </section>
+              <p class="feedback" id="budget-feedback" role="status" aria-live="polite" hidden></p>
+            </section>
             <button class="submit-button" id="sign-out-button" type="button">Sign out</button>
           </div>
 

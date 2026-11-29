@@ -98,7 +98,7 @@ function safeError(error) {
 }
 
 /** HTTP only: the auth service owns password verification and durable session state. */
-export function createHttpHandlers({ authService, allowedOrigin } = {}) {
+export function createHttpHandlers({ authService, allowedOrigin, controlService } = {}) {
   const configured = allowedOrigin === ALLOWED_ORIGIN && authService &&
     ['login', 'session', 'logout'].every((name) => typeof authService[name] === 'function');
   function handler(method, operation) {
@@ -115,7 +115,64 @@ export function createHttpHandlers({ authService, allowedOrigin } = {}) {
       }
     };
   }
+  async function controlOperation(request, action) {
+    // Recheck the durable session on every status/action request. Client UI
+    // state and possession of a control version never grant authority.
+    const session = await authService.session(readToken(request));
+    if (!session) return response(401, { authenticated: false }, clearCookie());
+    if (session.authenticated !== true || !Number.isSafeInteger(session.expiresAt) ||
+        session.expiresAt <= Date.now()) throw new Error('Invalid authentication result.');
+    if (!controlService || typeof controlService.status !== 'function' ||
+        typeof controlService.execute !== 'function') {
+      throw new RequestError(503, 'control_not_configured');
+    }
+    let body;
+    if (action) {
+      body = await readJson(request);
+      const keys = action === 'reopen'
+        ? ['expectedGeneration', 'expectedETag', 'resolution'] : ['expectedGeneration', 'expectedETag'];
+      if (Object.keys(body).length !== keys.length || keys.some(key => !Object.hasOwn(body, key)) ||
+          !Number.isSafeInteger(body.expectedGeneration) || body.expectedGeneration < 1 ||
+          typeof body.expectedETag !== 'string' || !/^"[\x21\x23-\x7e]{1,200}"$/.test(body.expectedETag) ||
+          action === 'reopen' && !['false-positive', 'remediated'].includes(body.resolution)) {
+        throw new RequestError(400);
+      }
+    }
+    try {
+      const result = action ? await controlService.execute(action, body) : await controlService.status();
+      const control = result?.control;
+      if (!control || typeof control.locked !== 'boolean' ||
+          !Number.isSafeInteger(control.generation) || control.generation < 1 ||
+          typeof control.updatedAt !== 'string' || control.updatedAt.length > 40 ||
+          !Number.isFinite(Date.parse(control.updatedAt)) ||
+          !['initialization', 'manual', 'verified-alert', 'recovery'].includes(control.reason) ||
+          !['none', 'pending', 'confirmed', 'false-positive', 'remediated'].includes(control.review) ||
+          !['Running', 'Stopped', 'Unknown'].includes(result.runtime?.state) ||
+          typeof result.etag !== 'string' || !/^"[\x21\x23-\x7e]{1,200}"$/.test(result.etag)) {
+        throw new Error('Invalid control result.');
+      }
+      // Explicit projection prevents private incident/replay state or provider
+      // diagnostics from accidentally entering a browser response.
+      return response(200, {
+        control: { locked: control.locked, generation: control.generation,
+          updatedAt: control.updatedAt, reason: control.reason, review: control.review },
+        runtime: { state: result.runtime.state }, etag: result.etag,
+      });
+    } catch (error) {
+      const codes = {
+        control_not_configured: 503, control_unavailable: 503, stale_control: 409,
+        invalid_transition: 409, invalid_resolution: 409, stop_unconfirmed: 503,
+        recovery_failed: 503, generation_exhausted: 503,
+      };
+      const code = Object.hasOwn(codes, error?.code ?? '') && codes[error.code] === error.status
+        ? error.code : 'control_unavailable';
+      throw new RequestError(codes[code], code);
+    }
+  }
   return Object.freeze({
+    budgetStatus: handler('GET', request => controlOperation(request)),
+    shutdown: handler('POST', request => controlOperation(request, 'shutdown')),
+    reopen: handler('POST', request => controlOperation(request, 'reopen')),
     login: handler('POST', async (request) => {
       const body = await readJson(request);
       validateLogin(body);

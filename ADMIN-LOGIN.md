@@ -1,9 +1,10 @@
 # Administrator login — private setup and recovery
 
-This stage authenticates the separate Simple Admin Console website. It has no
-connection or permissions to Simple Budget's accounts, financial records or
-lockdown controls. An authenticated page confirms sign-in and offers sign-out;
-service administration is a later stage.
+The separate Simple Admin Console website authenticates one administrator. Login
+setup grants no access to Simple Budget. Optional [manual controls](MANUAL-CONTROLS.md)
+require a separate private Azure configuration and add only maintenance-gate and
+API start/stop permissions. Budget accounts and financial records remain outside
+the console's permissions.
 
 The site's red/amber/green indicator describes **administrator sign-in
 availability**. It is not the status of the Budget service. Green means the
@@ -108,11 +109,13 @@ or private setup output when reporting an error.
   writes compare versions so concurrent failures/resets do not overwrite each
   other. Storage failures deny access.
 - No credential-bearing browser storage, third-party scripts, analytics,
-  financial records, account lists or Budget service access.
+  financial records or Budget account lists. Manual controls recheck the durable
+  session and exact origin before each action.
 
 These checks are not a penetration test or a claim of zero vulnerabilities.
-MFA/passkeys, service permissions, security alerts and operational monitoring
-remain future work before adding sensitive administration controls.
+MFA/passkeys, automatic security alerts and operational monitoring remain future
+work. Manual controls use this administrator password and expiring session;
+deploying them does not add a second authentication factor.
 
 ## Azure Shell recovery and access rotation
 

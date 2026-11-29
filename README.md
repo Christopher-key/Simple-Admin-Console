@@ -7,4 +7,8 @@ temporary failed-attempt locks, expiring sessions and private Cloud Shell recove
 See [administrator setup and recovery](ADMIN-LOGIN.md) before entering credentials.
 The GitHub Actions workflow deploys the administrator website and API to
 https://happy-water-081843810.4.azurestaticapps.net/ using Azure's generated secret reference.
-No Budget accounts, financial records or live service controls are connected.
+Optional [manual Budget controls](MANUAL-CONTROLS.md) add shutdown and reviewed
+reopening through the existing maintenance gate. They require separate private
+Azure configuration; deploying the website alone grants no service permissions.
+No Budget accounts or financial records are accessed. Automatic security triggers
+are not configured by this feature.

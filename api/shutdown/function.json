@@ -1,0 +1,22 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "shutdown",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "dataType": "binary",
+      "methods": [
+        "post"
+      ],
+      "route": "console/budget/shutdown"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}
