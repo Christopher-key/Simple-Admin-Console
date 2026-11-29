@@ -64,8 +64,15 @@ jobs:
           install -m 0644 portal/index.html portal/styles.css portal/login.js portal/staticwebapp.config.json .azure-static-site/
           install -d .azure-managed-api/src
           install -m 0644 api/host.json api/package.json api/package-lock.json .azure-managed-api/
-          install -m 0644 api/src/*.mjs .azure-managed-api/src/
-          cp -R api/node_modules .azure-managed-api/node_modules
+          install -m 0644 api/src/*.mjs api/src/*.cjs .azure-managed-api/src/
+          for endpoint in login session logout; do
+            python3 -m json.tool "api/$endpoint/function.json" > /dev/null
+            install -d ".azure-managed-api/$endpoint"
+            install -m 0644 "api/$endpoint/function.json" ".azure-managed-api/$endpoint/"
+          done
+          if test -d api/node_modules; then
+            cp -R api/node_modules .azure-managed-api/node_modules
+          fi
 
       - name: Get Azure deployment identity
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8

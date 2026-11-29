@@ -20,8 +20,9 @@ There is no browser-side service-status polling.
 
 The [Deploy admin console workflow](../.github/workflows/azure-static-web-apps-happy-water-081843810.yml)
 tests authentication, packages four public static files, and deploys a separate
-managed API package containing only the authentication runtime and its locked
-dependencies. It preserves Azure's generated deployment-secret reference and
+managed API package containing only the authentication runtime and explicit
+HTTP route definitions. The API uses Node's built-in libraries and has no
+third-party runtime dependencies. It preserves Azure's generated deployment-secret reference and
 identity-token authentication. Native, bridge, infrastructure, account state,
 documentation and test files are not published as website content.
 

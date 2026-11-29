@@ -1,0 +1,19 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "logout",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "methods": ["post"],
+      "route": "admin/logout"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

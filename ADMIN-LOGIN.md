@@ -13,6 +13,8 @@ red means the account service could not be reached or needs configuration.
 ## What runs in Azure
 
 The existing Static Web App deploys its managed Node.js API on the same origin.
+Explicit HTTP trigger definitions are included in the API package so Azure can
+discover the login, session and logout routes without additional indexing settings.
 Private setup creates one **dedicated Standard LRS Storage account**, a private
 container and one authentication-state blob in `SimpleProdcutGroup`. This is
 separate from every Budget resource. Storage capacity and request charges can

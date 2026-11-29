@@ -3,15 +3,12 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "main": "src/functions.mjs",
+  "main": "src/functions.cjs",
   "engines": {
     "node": "22.x"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/auth.mjs && node --check src/http.mjs && node --check src/storage.mjs && node --check src/functions.mjs"
-  },
-  "dependencies": {
-    "@azure/functions": "4.17.1"
+    "check": "node --check src/auth.mjs && node --check src/http.mjs && node --check src/storage.mjs && node --check src/functions.cjs"
   }
 }
