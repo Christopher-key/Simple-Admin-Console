@@ -30,6 +30,7 @@ button { cursor: pointer; }
 .stage-label[data-state="available"] > span:first-child { background: #17614f; }
 .stage-label[data-state="unavailable"] > span:first-child { background: #b94138; }
 .login-layout { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; border: 1px solid #dce4dd; border-radius: 24px; background: white; box-shadow: 0 18px 60px #163f2c08; }
+.login-layout.is-unlocked { grid-template-columns: minmax(0, 1fr); }
 .intro-panel { position: relative; display: flex; flex-direction: column; justify-content: space-between; min-height: 682px; padding: 54px 48px 39px; overflow: hidden; color: #f5f8f2; background: #153e35; }
 .intro-panel::after { content: ""; position: absolute; width: 410px; height: 410px; border: 1px solid #ffffff0b; border-radius: 50%; right: -230px; bottom: -220px; box-shadow: 0 0 0 60px #ffffff04, 0 0 0 120px #ffffff03; pointer-events: none; }
 .eyebrow { margin: 0 0 17px; color: #64756d; text-transform: uppercase; letter-spacing: 1.7px; font-size: 10px; font-weight: 750; }
@@ -53,7 +54,7 @@ h1 { margin: 0; font-size: clamp(30px, 3vw, 39px); font-weight: 550; letter-spac
 .outline-icon svg { width: 21px; height: 21px; }
 .intro-footer p { margin: 0; font-size: 11px; color: #bdcfc5; line-height: 1.7; }
 .intro-footer strong { font-weight: 500; color: #e4ede0; }
-.form-panel { padding: 48px 52px 33px; }
+.form-panel { min-width: 0; padding: 48px 52px 33px; }
 .access-icon { display: grid; place-items: center; width: 43px; height: 43px; background: #eef4eb; border: 1px solid #e2e9df; border-radius: 12px; color: #3c6851; margin-bottom: 27px; }
 .access-icon svg { width: 23px; height: 23px; }
 .form-heading .eyebrow { margin-bottom: 8px; }

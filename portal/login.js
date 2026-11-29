@@ -14,6 +14,8 @@ const title = document.querySelector("#login-title");
 const accessDescription = document.querySelector("#access-description");
 const signInStatus = document.querySelector("#sign-in-status");
 const statusLabel = document.querySelector("#status-label");
+const loginLayout = document.querySelector(".login-layout");
+const introPanel = document.querySelector(".intro-panel");
 const budgetControls = document.querySelector("#budget-controls");
 const budgetStatus = document.querySelector("#budget-status");
 const budgetStatusLabel = document.querySelector("#budget-status-label");
@@ -95,6 +97,10 @@ function availability(state) {
 
 function render() {
   const busy = pending !== null;
+  // Keep the layout steady during session rechecks; access still uses authenticated.
+  const unlockedLayout = authenticated || (pending === "session" && loginLayout.classList.contains("is-unlocked"));
+  introPanel.hidden = unlockedLayout;
+  loginLayout.classList.toggle("is-unlocked", unlockedLayout);
   form.hidden = authenticated || signOutUnconfirmed;
   form.setAttribute("aria-busy", String(busy));
   identifier.disabled = busy;
