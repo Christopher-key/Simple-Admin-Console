@@ -22,7 +22,9 @@ The [Deploy admin console workflow](../.github/workflows/azure-static-web-apps-h
 tests authentication, packages four public static files, and deploys a separate
 managed API package containing only the authentication runtime and explicit
 HTTP route definitions. The API uses Node's built-in libraries and has no
-third-party runtime dependencies. It preserves Azure's generated deployment-secret reference and
+third-party runtime dependencies. Azure performs the normal managed API build
+from that isolated package; the static website needs no build. The workflow
+preserves Azure's generated deployment-secret reference and
 identity-token authentication. Native, bridge, infrastructure, account state,
 documentation and test files are not published as website content.
 

@@ -70,9 +70,6 @@ jobs:
             install -d ".azure-managed-api/$endpoint"
             install -m 0644 "api/$endpoint/function.json" ".azure-managed-api/$endpoint/"
           done
-          if test -d api/node_modules; then
-            cp -R api/node_modules .azure-managed-api/node_modules
-          fi
 
       - name: Get Azure deployment identity
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
@@ -91,7 +88,8 @@ jobs:
           api_location: "/.azure-managed-api"
           output_location: ""
           skip_app_build: true
-          skip_api_build: true
+          skip_api_build: false
+          api_build_command: "npm ci --ignore-scripts --omit=dev --no-audit"
           production_branch: main
 
       - name: Verify public login page and fail-closed API
