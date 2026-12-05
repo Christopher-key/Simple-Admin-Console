@@ -1,3 +1,5 @@
+import { ArchiveError, validateArchiveAccount } from './archives.mjs';
+
 export const ALLOWED_ORIGIN = 'https://happy-water-081843810.4.azurestaticapps.net';
 const COOKIE = '__Host-simple_admin_session';
 const BODY_LIMIT = 4 * 1024;
@@ -82,7 +84,7 @@ function readToken(request) {
   return token;
 }
 
-async function readJson(request) {
+async function readJsonBytes(request) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get('content-type') ?? '')) {
     throw new RequestError(400);
   }
@@ -103,9 +105,7 @@ async function readJson(request) {
       chunks.push(value);
     }
     if (declared !== null && Number(declared) !== length) throw new RequestError(400);
-    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)));
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RequestError(400);
-    return value;
+    return Buffer.concat(chunks, length);
   } catch (error) {
     if (error instanceof RequestError) throw error;
     throw new RequestError(400);
@@ -113,6 +113,15 @@ async function readJson(request) {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+async function readJson(request) {
+  const bytes = await readJsonBytes(request);
+  try {
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RequestError(400);
+    return value;
+  } catch { throw new RequestError(400); }
 }
 
 function validateLogin(body) {
@@ -135,7 +144,7 @@ function safeError(error) {
 }
 
 /** HTTP only: the auth service owns password verification and durable session state. */
-export function createHttpHandlers({ authService, allowedOrigin, controlService } = {}) {
+export function createHttpHandlers({ authService, allowedOrigin, controlService, archiveService } = {}) {
   const configured = allowedOrigin === ALLOWED_ORIGIN && authService &&
     ['login', 'session', 'logout'].every((name) => typeof authService[name] === 'function');
   function handler(method, operation) {
@@ -151,6 +160,60 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
         return safeError(error);
       }
     };
+  }
+  function archiveError(error) {
+    if (error instanceof RequestError) return safeError(error);
+    const codes = new Set(['archive_not_configured', 'archive_unavailable', 'archive_notifications_not_configured',
+      'invalid_request', 'invalid_subscription', 'invalid_event', 'invalid_event_signature', 'stale_archive',
+      'archive_subscription_limit', 'archive_reopen_unconfirmed', 'archive_notification_pending']);
+    if (error instanceof ArchiveError && codes.has(error.code) && [400, 401, 409, 503].includes(error.status)) {
+      return response(error.status, { error: error.code });
+    }
+    return response(503, { error: 'archive_unavailable' });
+  }
+  async function archiveOperation(request, operation) {
+    const token = readToken(request), pageKey = readPageKey(request);
+    if (!pageKey) return response(401, { authenticated: false });
+    const session = await authService.session(token, pageKey);
+    if (!session) return response(401, { authenticated: false });
+    if (session.authenticated !== true || !Number.isSafeInteger(session.expiresAt) || session.expiresAt <= Date.now()) {
+      throw new Error('Invalid authentication result.');
+    }
+    if (!archiveService || typeof archiveService[operation] !== 'function') return response(503, { error: 'archive_not_configured' });
+    try {
+      if (operation === 'list') {
+        const result = await archiveService.list();
+        if (!result || !Array.isArray(result.accounts) || result.accounts.length > 100 ||
+            !Array.isArray(result.events) || result.events.length > 200 || typeof result.notificationsConfigured !== 'boolean') throw new Error('Invalid archive result.');
+        return response(200, { accounts: result.accounts.map(validateArchiveAccount), events: result.events.map(validateArchiveAccount),
+          notificationsConfigured: result.notificationsConfigured });
+      }
+      if (operation === 'notificationConfig') {
+        const value = await archiveService.notificationConfig();
+        if (!value || typeof value.configured !== 'boolean' || value.configured &&
+            (typeof value.publicKey !== 'string' || !/^[A-Za-z0-9_-]{87}$/.test(value.publicKey) || Buffer.from(value.publicKey, 'base64url').length !== 65)) throw new Error('Invalid push configuration.');
+        return response(200, { configured: value.configured, publicKey: value.configured ? value.publicKey : null });
+      }
+      const input = await readJson(request);
+      if (operation === 'reopen') {
+        const keys = ['accountId', 'archiveId', 'expectedVersion', 'resolution'];
+        if (Object.keys(input).length !== keys.length || keys.some(key => !Object.hasOwn(input, key)) ||
+            typeof input.accountId !== 'string' || !validPageKey(input.accountId) || typeof input.archiveId !== 'string' || !UUID.test(input.archiveId) ||
+            !Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1 || !['user-error', 'security-reviewed'].includes(input.resolution)) throw new RequestError(400);
+        // Recheck the durable session immediately before the availability change.
+        const current = await authService.session(token, pageKey);
+        if (!current) return response(401, { authenticated: false });
+        if (current.authenticated !== true || !Number.isSafeInteger(current.expiresAt) || current.expiresAt <= Date.now()) throw new Error('Invalid authentication result.');
+        const account = validateArchiveAccount(await archiveService.reopen(input));
+        if (account.accountId !== input.accountId || account.archiveId !== input.archiveId || account.status !== 'reopened' ||
+            account.version !== input.expectedVersion + 1 || account.resolution !== input.resolution) throw new ArchiveError(503, 'archive_reopen_unconfirmed');
+        return response(200, { account });
+      }
+      if (Object.keys(input).length !== 1 || typeof input.endpoint !== 'string') throw new RequestError(400);
+      const value = await archiveService[operation](input);
+      if (value?.subscribed !== (operation === 'subscribe')) throw new Error('Invalid subscription result.');
+      return response(200, { subscribed: value.subscribed });
+    } catch (error) { return archiveError(error); }
   }
   async function controlOperation(request, action) {
     // Recheck the durable session on every status/action request. Client UI
@@ -237,6 +300,20 @@ export function createHttpHandlers({ authService, allowedOrigin, controlService 
     }
   }
   return Object.freeze({
+    archives: handler('GET', request => archiveOperation(request, 'list')),
+    accountReopen: handler('POST', request => archiveOperation(request, 'reopen')),
+    notificationConfig: handler('GET', request => archiveOperation(request, 'notificationConfig')),
+    notificationSubscribe: handler('POST', request => archiveOperation(request, 'subscribe')),
+    notificationUnsubscribe: handler('POST', request => archiveOperation(request, 'unsubscribe')),
+    archiveEvent: async request => {
+      try {
+        if (request.method !== 'POST') throw new RequestError(405);
+        if (!archiveService || typeof archiveService.ingest !== 'function') return response(503, { error: 'archive_not_configured' });
+        const result = await archiveService.ingest(await readJsonBytes(request), request.headers);
+        if (result?.accepted !== true || typeof result.duplicate !== 'boolean') throw new Error('Invalid event acknowledgement.');
+        return response(200, { accepted: true, duplicate: result.duplicate });
+      } catch (error) { return archiveError(error); }
+    },
     logs: handler('GET', async request => {
       const token = readToken(request);
       const pageKey = readPageKey(request);

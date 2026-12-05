@@ -42,6 +42,29 @@ const logsTracking = document.querySelector("#logs-tracking");
 const logsLastFailed = document.querySelector("#logs-last-failed");
 const logEvents = document.querySelector("#log-events");
 const logsFeedback = document.querySelector("#logs-feedback");
+const accountsTab = document.querySelector("#accounts-tab");
+const accountsScreen = document.querySelector("#accounts-screen");
+const accountsRefresh = document.querySelector("#accounts-refresh");
+const archiveAccounts = document.querySelector("#archive-accounts");
+const archiveHistory = document.querySelector("#archive-history");
+const accountsFeedback = document.querySelector("#accounts-feedback");
+const notificationsEnable = document.querySelector("#notifications-enable");
+const notificationsDisable = document.querySelector("#notifications-disable");
+const notificationsStatus = document.querySelector("#notifications-status");
+const notificationsInstallHint = document.querySelector("#notifications-install-hint");
+
+const ASSESSMENT_LABELS = Object.freeze({
+  "possible-user-error": "Possible user error",
+  "suspected-attack": "Suspected attack—review needed",
+  undetermined: "Review needed; cause unknown"
+});
+const SIGNAL_LABELS = Object.freeze({
+  "multiple-sources": "Failed sign-ins came from more than one source. Shared networks or changing connections may also explain this.",
+  "rapid-failures": "Failed sign-ins occurred close together. This can reflect repeated attempts or a user retrying.",
+  "repeat-archive-within-24h": "This account was archived again within 24 hours. Review the earlier events before choosing a resolution.",
+  "single-known-source": "Failed sign-ins came from one known source. This may reflect user error, but it does not establish the cause.",
+  "unknown-source": "The sign-in source could not be established. The cause cannot be determined from this evidence alone."
+});
 
 const EVENT_LABELS = Object.freeze({
   login_failed: "Sign-in failed", login_succeeded: "Signed in", account_locked: "Temporary sign-in lock started",
@@ -57,6 +80,7 @@ const CLOCK_SKEW_ALLOWANCE_MS = 5 * 60_000;
 const PAGE_KEY_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const RELOCK_MESSAGE = "Console locked. Sign in again.";
 const ACTION_RELOCK_MESSAGE = "Console locked. A service action may still complete. Sign in again and refresh status before taking further action.";
+const ACCOUNT_ACTION_RELOCK_MESSAGE = "Console locked. An account reopening may still complete. Sign in again and refresh account review before taking further action.";
 const SETUP_MESSAGE = "Administrator account setup is incomplete. Complete the private Azure Shell setup, then refresh this page.";
 const UNAVAILABLE_MESSAGE = "Administrator sign-in is temporarily unavailable. Ask your console operator to restore the sign-in service, then try again.";
 const INVALID_SESSION_MESSAGE = "The sign-in service returned an invalid or expired session. Check your device date and time, refresh this page, and sign in again.";
@@ -77,6 +101,16 @@ let budgetAction = null;
 let budgetRefreshRequested = false;
 let selectedView = "controls";
 let logsRefreshRequested = false;
+let accountsState = null;
+let accountsRefreshRequested = false;
+let accountsRequireRefresh = false;
+let archiveAction = null;
+let archiveResolution = "";
+let notificationConfig = null;
+let notificationRefreshRequested = false;
+let notificationSubscribed = false;
+let notificationSubscription = null;
+let notificationOperation = 0;
 
 function hidePassword() {
   password.type = "password";
@@ -134,11 +168,14 @@ function render() {
   }
   renderBudget();
   renderLogs();
+  renderAccounts();
   consoleNav.hidden = !authenticated;
   controlsTab.disabled = busy || !authenticated;
   logsTab.disabled = busy || !authenticated;
+  accountsTab.disabled = busy || !authenticated;
   controlsTab.setAttribute("aria-pressed", String(selectedView === "controls"));
   logsTab.setAttribute("aria-pressed", String(selectedView === "logs"));
+  accountsTab.setAttribute("aria-pressed", String(selectedView === "accounts"));
 }
 
 function clearExpiry() {
@@ -153,6 +190,7 @@ function clearSession() {
   hidePassword();
   clearBudget();
   clearLogs();
+  clearAccounts();
   selectedView = "controls";
   clearExpiry();
 }
@@ -164,6 +202,8 @@ function invalidateRequest() {
   pending = null;
   budgetRefreshRequested = false;
   logsRefreshRequested = false;
+  accountsRefreshRequested = false;
+  notificationRefreshRequested = false;
 }
 
 function revokePage(key) {
@@ -182,13 +222,15 @@ function revokePage(key) {
 function relock(message = RELOCK_MESSAGE) {
   const key = pageKey;
   const actionPending = pending === "budget-shutdown" || pending === "budget-reopen";
+  const accountActionPending = pending === "account-reopen";
   invalidateRequest();
   clearSession();
   signOutUnconfirmed = false;
   form.reset();
   hidePassword();
   // Duplicate lifecycle events and readiness checks must retain this warning.
-  relockMessage = actionPending || relockMessage === ACTION_RELOCK_MESSAGE ? ACTION_RELOCK_MESSAGE : message;
+  relockMessage = accountActionPending || relockMessage === ACCOUNT_ACTION_RELOCK_MESSAGE ? ACCOUNT_ACTION_RELOCK_MESSAGE
+    : actionPending || relockMessage === ACTION_RELOCK_MESSAGE ? ACTION_RELOCK_MESSAGE : message;
   availability(settledAvailability);
   notice(relockMessage);
   render();
@@ -210,8 +252,11 @@ function acceptLogin(data) {
   pageKey = data.pageKey;
   relockMessage = "";
   signOutUnconfirmed = false;
+  // Notification links select only a public screen, never an account or proof.
+  selectedView = new URLSearchParams(window.location.search).get("view") === "accounts" ? "accounts" : "controls";
   budgetRefreshRequested = selectedView === "controls";
   logsRefreshRequested = selectedView === "logs";
+  accountsRefreshRequested = selectedView === "accounts";
   form.reset();
   hidePassword();
   // Readiness checks and activity never restart this timer.
@@ -228,7 +273,7 @@ async function request(kind, path, method, body, handleResponse, handleFailure, 
   requestController = controller;
   pending = kind;
   const isControlRequest = kind.startsWith("budget-");
-  const updatesAvailability = !isControlRequest && kind !== "logs";
+  const updatesAvailability = ["session", "login", "logout"].includes(kind);
   if (updatesAvailability) availability("checking");
   render();
   const timeout = window.setTimeout(() => controller.abort(), isControlRequest ? 45_000 : REQUEST_TIMEOUT_MS);
@@ -260,7 +305,7 @@ async function request(kind, path, method, body, handleResponse, handleFailure, 
     if (generation === requestGeneration && pageActive) {
       if (updatesAvailability) availability(statusIsAvailable(response.status, data) ? "available"
         : response.status === 429 ? "locked" : "unavailable");
-      handleResponse(response.status, data);
+      await handleResponse(response.status, data);
     }
   } catch {
     if (generation === requestGeneration && pageActive) {
@@ -279,6 +324,12 @@ async function request(kind, path, method, body, handleResponse, handleFailure, 
       } else if (budgetRefreshRequested && authenticated) {
         budgetRefreshRequested = false;
         loadBudgetStatus();
+      } else if (accountsRefreshRequested && authenticated) {
+        accountsRefreshRequested = false;
+        loadAccounts();
+      } else if (notificationRefreshRequested && authenticated) {
+        notificationRefreshRequested = false;
+        loadNotificationConfig();
       }
     }
   }
@@ -315,10 +366,11 @@ function checkSession() {
   authenticated = false;
   clearBudget();
   clearLogs();
+  clearAccounts();
   notice(relockMessage || "Checking sign-in availability…");
   request("session", "/api/console/session", "GET", undefined, (status, data) => {
     clearSession();
-    if (relockMessage === ACTION_RELOCK_MESSAGE) {
+    if ([ACTION_RELOCK_MESSAGE, ACCOUNT_ACTION_RELOCK_MESSAGE].includes(relockMessage)) {
       notice(relockMessage);
       return;
     }
@@ -340,7 +392,7 @@ function checkSession() {
     }
   }, () => {
     clearSession();
-    notice(relockMessage === ACTION_RELOCK_MESSAGE ? relockMessage : "Unable to reach the sign-in service. Try again.", true);
+    notice([ACTION_RELOCK_MESSAGE, ACCOUNT_ACTION_RELOCK_MESSAGE].includes(relockMessage) ? relockMessage : "Unable to reach the sign-in service. Try again.", true);
   }, null);
 }
 
@@ -428,14 +480,419 @@ function selectView(view) {
   budgetAction = null;
   budgetResolution.value = "";
   clearLogs();
+  clearAccounts();
   render();
   if (view === "logs") loadLogs();
+  else if (view === "accounts") loadAccounts();
   else loadBudgetStatus();
 }
 
 controlsTab.addEventListener("click", () => selectView("controls"));
 logsTab.addEventListener("click", () => selectView("logs"));
 logsRefresh.addEventListener("click", loadLogs);
+accountsTab.addEventListener("click", () => selectView("accounts"));
+accountsRefresh.addEventListener("click", loadAccounts);
+
+function accountsNotice(message = "", isError = false) {
+  accountsFeedback.textContent = message;
+  accountsFeedback.hidden = message === "";
+  accountsFeedback.dataset.tone = isError ? "error" : "status";
+}
+
+function clearAccounts() {
+  accountsState = null;
+  accountsRefreshRequested = false;
+  accountsRequireRefresh = false;
+  archiveAction = null;
+  archiveResolution = "";
+  archiveAccounts.replaceChildren();
+  archiveHistory.replaceChildren();
+  accountsNotice();
+  notificationOperation += 1;
+  notificationConfig = null;
+  notificationRefreshRequested = false;
+  notificationSubscribed = false;
+  notificationSubscription = null;
+  notificationsStatus.textContent = "Open account review to check notification availability.";
+  notificationsInstallHint.hidden = true;
+}
+
+function validArchive(record) {
+  const iso = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/.test(value)
+    && Number.isFinite(Date.parse(value));
+  return record && typeof record === "object"
+    && typeof record.accountId === "string" && PAGE_KEY_PATTERN.test(record.accountId)
+    && typeof record.archiveId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.archiveId)
+    && iso(record.archivedAt) && ["archived", "reopened"].includes(record.status)
+    && Object.hasOwn(ASSESSMENT_LABELS, record.assessment)
+    && Array.isArray(record.signals) && record.signals.length <= 5
+    && new Set(record.signals).size === record.signals.length
+    && record.signals.every(signal => typeof signal === "string" && Object.hasOwn(SIGNAL_LABELS, signal))
+    && record.failedAttempts === 3 && Number.isSafeInteger(record.version) && record.version >= 1
+    && (record.reviewedAt == null || iso(record.reviewedAt))
+    && (record.resolution == null || ["user-error", "security-reviewed"].includes(record.resolution))
+    && (record.status !== "reopened" || (iso(record.reviewedAt) && ["user-error", "security-reviewed"].includes(record.resolution)));
+}
+
+function validAccounts(data) {
+  return data && Array.isArray(data.accounts) && data.accounts.length <= 1000
+    && Array.isArray(data.events) && data.events.length <= 1000
+    && typeof data.notificationsConfigured === "boolean"
+    && new Set(data.accounts.map(record => record?.accountId)).size === data.accounts.length
+    && data.accounts.every(validArchive) && data.events.every(validArchive);
+}
+
+function archiveText(tag, text, className) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function resolutionLabel(resolution) {
+  return resolution === "user-error" ? "User error reviewed" : "Security reviewed";
+}
+
+function renderAccountCards() {
+  const fragment = document.createDocumentFragment();
+  for (const record of accountsState?.accounts ?? []) {
+    const card = document.createElement("article");
+    card.className = "archive-card";
+    card.dataset.status = record.status;
+    card.append(archiveText("h5", ASSESSMENT_LABELS[record.assessment], "archive-assessment"));
+    card.append(archiveText("p", "Account reference", "service-note"));
+    card.append(archiveText("code", record.accountId, "account-identifier"));
+    card.append(archiveText("p", (record.status === "archived" ? "Archived" : "Reopened")
+      + " · 3 consecutive failed sign-ins", "archive-state"));
+    card.append(archiveText("p", "Archived: " + new Date(record.archivedAt).toLocaleString(), "service-note"));
+    const signals = document.createElement("ul");
+    signals.className = "archive-signals";
+    for (const signal of record.signals) signals.append(archiveText("li", SIGNAL_LABELS[signal]));
+    card.append(signals);
+    if (record.status === "reopened") {
+      card.append(archiveText("p", resolutionLabel(record.resolution) + " · "
+        + new Date(record.reviewedAt).toLocaleString() + ". Read-only history.", "service-note"));
+    } else {
+      const reopen = archiveText("button", "Reopen account", "control-button");
+      reopen.type = "button";
+      reopen.disabled = pending !== null || accountsRequireRefresh;
+      reopen.addEventListener("click", () => prepareAccountReopen(record));
+      card.append(reopen);
+    }
+    if (archiveAction?.accountId === record.accountId && archiveAction.archiveId === record.archiveId) {
+      const confirmation = document.createElement("section");
+      confirmation.className = "control-confirmation";
+      confirmation.id = "account-confirmation";
+      confirmation.setAttribute("aria-labelledby", "account-confirm-title");
+      const heading = archiveText("h5", "Confirm account reopening");
+      heading.id = "account-confirm-title";
+      heading.tabIndex = -1;
+      const label = archiveText("label", "Account reopening reason");
+      label.htmlFor = "account-resolution";
+      const resolution = document.createElement("select");
+      resolution.id = "account-resolution";
+      for (const [value, text] of [["", "Choose a reason"], ["user-error", "User error reviewed"], ["security-reviewed", "Security reviewed"]]) {
+        const option = archiveText("option", text);
+        option.value = value;
+        resolution.append(option);
+      }
+      resolution.value = archiveResolution;
+      resolution.disabled = pending !== null;
+      const actions = document.createElement("div");
+      actions.className = "service-actions";
+      const confirm = archiveText("button", "Confirm account reopening", "control-button");
+      confirm.type = "button";
+      confirm.disabled = pending !== null || !archiveResolution || accountsRequireRefresh;
+      confirm.addEventListener("click", reopenAccount);
+      resolution.addEventListener("change", () => {
+        archiveResolution = resolution.value;
+        confirm.disabled = pending !== null || !archiveResolution || accountsRequireRefresh;
+      });
+      const cancel = archiveText("button", "Cancel account reopening", "control-button secondary-button");
+      cancel.type = "button";
+      cancel.disabled = pending !== null;
+      cancel.addEventListener("click", () => {
+        if (pending !== null) return;
+        archiveAction = null;
+        archiveResolution = "";
+        renderAccountCards();
+      });
+      actions.append(confirm, cancel);
+      confirmation.append(heading, archiveText("p", "Reopen only after reviewing these signals and confirming it is appropriate to restore account access."), label, resolution, actions);
+      card.append(confirmation);
+    }
+    fragment.append(card);
+  }
+  archiveAccounts.replaceChildren(fragment);
+  const history = document.createDocumentFragment();
+  for (const record of accountsState?.events ?? []) {
+    const item = document.createElement("li");
+    item.append(archiveText("span", record.status === "reopened" ? "Account reopened · " + resolutionLabel(record.resolution) : "Account archived · " + ASSESSMENT_LABELS[record.assessment]));
+    item.append(archiveText("code", record.accountId, "account-identifier"));
+    const time = archiveText("time", new Date(record.reviewedAt || record.archivedAt).toLocaleString());
+    time.dateTime = record.reviewedAt || record.archivedAt;
+    item.append(time);
+    history.append(item);
+  }
+  archiveHistory.replaceChildren(history);
+}
+
+function notificationsSupported() {
+  return window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function renderAccounts() {
+  accountsScreen.hidden = !authenticated || selectedView !== "accounts";
+  accountsScreen.setAttribute("aria-busy", String(pending !== null));
+  accountsRefresh.disabled = pending !== null || !authenticated;
+  notificationsEnable.disabled = pending !== null || !authenticated || !notificationConfig?.configured
+    || !notificationsSupported() || Notification.permission === "denied" || notificationSubscribed;
+  notificationsDisable.disabled = pending !== null || !authenticated || !notificationSubscription;
+  if (!authenticated) return;
+  renderAccountCards();
+}
+
+function accountsError(status, action = false) {
+  archiveAction = null;
+  archiveResolution = "";
+  accountsRequireRefresh = true;
+  if (status === 401) {
+    clearSession();
+    notice("Your session has ended. Sign in again.");
+    return;
+  }
+  accountsNotice(status === 409 ? "The account state changed. Refresh account review before trying again."
+    : action ? "The reopening result could not be confirmed. Refresh account review before taking further action."
+      : "Account review could not be loaded. Refresh account review to try again.", true);
+}
+
+function loadAccounts() {
+  if (!authenticated || selectedView !== "accounts" || pending !== null || !pageActive) return;
+  accountsState = null;
+  accountsRequireRefresh = true;
+  archiveAction = null;
+  archiveResolution = "";
+  accountsNotice("Loading account review…");
+  request("accounts", "/api/console/archives", "GET", undefined, (status, data) => {
+    if (status !== 200 || !validAccounts(data)) return accountsError(status);
+    accountsState = data;
+    accountsRequireRefresh = false;
+    accountsNotice(data.accounts.length === 0 ? "No archived accounts have been recorded." : "");
+    notificationConfig = null;
+    notificationSubscribed = false;
+    notificationSubscription = null;
+    if (data.notificationsConfigured) {
+      notificationsStatus.textContent = "Checking notification availability…";
+      notificationRefreshRequested = true;
+    } else {
+      notificationConfig = { configured: false };
+      notificationsStatus.textContent = "Review notifications are not configured by the operator.";
+      void discoverNotificationSubscription();
+    }
+  }, () => accountsError(0));
+}
+
+function prepareAccountReopen(record) {
+  if (!authenticated || !pageActive || pending !== null || accountsRequireRefresh || record.status !== "archived") return;
+  archiveAction = record;
+  archiveResolution = "";
+  accountsNotice();
+  renderAccountCards();
+  document.querySelector("#account-confirm-title")?.focus();
+}
+
+function reopenAccount() {
+  if (!authenticated || !pageActive || pending !== null || !archiveAction || accountsRequireRefresh
+      || !["user-error", "security-reviewed"].includes(archiveResolution)) return;
+  const record = archiveAction;
+  const body = { accountId: record.accountId, archiveId: record.archiveId, expectedVersion: record.version, resolution: archiveResolution };
+  archiveAction = null;
+  archiveResolution = "";
+  accountsRequireRefresh = true;
+  accountsNotice("Requesting account reopening…");
+  request("account-reopen", "/api/console/accounts/reopen", "POST", body, (status, data) => {
+    if (status === 200 && validArchive(data?.account) && data.account.accountId === record.accountId
+        && data.account.archiveId === record.archiveId && data.account.status === "reopened"
+        && data.account.version === record.version + 1 && data.account.resolution === body.resolution) {
+      accountsNotice("Account reopening verified. Refreshing account review…");
+      accountsRefreshRequested = true;
+    } else accountsError(status, true);
+  }, () => accountsError(0, true));
+}
+
+function vapidPublicKey(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{87}$/.test(value)) return null;
+  try {
+    const bytes = Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/") + "="), character => character.charCodeAt(0));
+    return bytes.length === 65 && bytes[0] === 4 ? bytes : null;
+  } catch { return null; }
+}
+
+async function discoverNotificationSubscription() {
+  if (!notificationsSupported()) return;
+  const operation = notificationOperation;
+  const key = pageKey;
+  const config = notificationConfig;
+  const current = () => operation === notificationOperation && authenticated && pageActive
+    && pageKey === key && notificationConfig === config && selectedView === "accounts";
+  try {
+    // Reading an existing subscription never registers a worker or requests
+    // permission. Keep Disable available after a refresh or a new sign-in.
+    const registration = await navigator.serviceWorker.getRegistration("/service-worker.js");
+    if (!current()) return;
+    const subscription = await registration?.pushManager.getSubscription();
+    if (!current() || !subscription || typeof subscription.endpoint !== "string") return;
+    notificationSubscription = subscription;
+    notificationsStatus.textContent = config?.configured
+      ? "This browser has a notification subscription. Enable notifications to confirm registration, or disable notifications."
+      : "Review notifications are not configured by the operator. An existing browser subscription can still be disabled.";
+    renderAccounts();
+  } catch {
+    // Availability remains useful even when an existing subscription cannot be inspected.
+  }
+}
+
+function loadNotificationConfig() {
+  if (!authenticated || selectedView !== "accounts" || pending !== null || !pageActive) return;
+  request("notifications-config", "/api/console/notifications/config", "GET", undefined, (status, data) => {
+    if (status === 401) {
+      clearSession();
+      notice("Your session has ended. Sign in again.");
+      return;
+    }
+    if (status !== 200 || typeof data?.configured !== "boolean" || (data.configured && !vapidPublicKey(data.publicKey))) {
+      notificationsStatus.textContent = "Notification availability could not be confirmed. Refresh account review to try again.";
+      return;
+    }
+    notificationConfig = data;
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    notificationsInstallHint.hidden = !ios;
+    notificationsStatus.textContent = !data.configured ? "Review notifications are not configured by the operator."
+      : !notificationsSupported() ? "This browser does not support review notifications."
+        : Notification.permission === "denied" ? "Notifications are blocked in this browser. Change your browser permission settings to enable them."
+          : "Enable this browser to receive generic account review notices.";
+    void discoverNotificationSubscription();
+  }, () => {
+    notificationsStatus.textContent = "Notification availability could not be confirmed. Refresh account review to try again.";
+  });
+}
+
+async function activePushRegistration() {
+  const registration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
+  if (registration.active) return registration;
+  const worker = registration.installing || registration.waiting;
+  if (!worker) throw new Error("Notification worker unavailable");
+  await new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      worker.removeEventListener("statechange", changed);
+      reject(new Error("Notification worker activation timed out"));
+    }, REQUEST_TIMEOUT_MS);
+    function changed() {
+      if (!["activated", "redundant"].includes(worker.state)) return;
+      window.clearTimeout(timer);
+      worker.removeEventListener("statechange", changed);
+      if (worker.state === "activated") resolve();
+      else reject(new Error("Notification worker unavailable"));
+    }
+    worker.addEventListener("statechange", changed);
+    changed();
+  });
+  return registration;
+}
+
+notificationsEnable.addEventListener("click", async () => {
+  if (!authenticated || !pageActive || pending !== null || !notificationConfig?.configured || !notificationsSupported()) return;
+  const operation = ++notificationOperation;
+  const key = pageKey;
+  const current = () => operation === notificationOperation && authenticated && pageActive && pageKey === key;
+  pending = "notifications-enable";
+  notificationsStatus.textContent = "Waiting for notification permission…";
+  render();
+  let subscription;
+  try {
+    // Only this explicit button click can request permission or subscribe.
+    const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+    if (!current()) return;
+    if (permission !== "granted") {
+      notificationsStatus.textContent = "Notifications are not enabled. Browser permission was not granted.";
+      return;
+    }
+    const registration = await activePushRegistration();
+    if (!current()) return;
+    subscription = await registration.pushManager.getSubscription();
+    if (!current()) return;
+    if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidPublicKey(notificationConfig.publicKey) });
+    if (!current()) return;
+    if (!subscription || typeof subscription.endpoint !== "string") throw new Error("Invalid subscription");
+    notificationSubscription = subscription;
+    pending = null;
+    request("notifications-subscribe", "/api/console/notifications/subscribe", "POST", { endpoint: subscription.endpoint }, (status, data) => {
+      if (status === 401) {
+        clearSession();
+        notice("Your session has ended. Sign in again.");
+      } else if ((status === 200 || status === 201) && data?.subscribed === true) {
+        notificationSubscribed = true;
+        notificationsStatus.textContent = "Notifications enabled for this browser.";
+      } else {
+        notificationsStatus.textContent = "Notification registration could not be confirmed. Refresh account review, then enable notifications to try again.";
+      }
+    }, () => {
+      notificationsStatus.textContent = "Notification registration could not be confirmed. Refresh account review, then enable notifications to try again.";
+    });
+  } catch {
+    if (current()) notificationsStatus.textContent = "Notifications could not be enabled. Refresh account review to try again.";
+  } finally {
+    if (current() && pending === "notifications-enable") {
+      pending = null;
+      render();
+    }
+  }
+});
+
+notificationsDisable.addEventListener("click", async () => {
+  if (!authenticated || !pageActive || pending !== null || !notificationSubscription || !notificationsSupported()) return;
+  const operation = ++notificationOperation;
+  const key = pageKey;
+  const current = () => operation === notificationOperation && authenticated && pageActive && pageKey === key;
+  pending = "notifications-disable";
+  render();
+  try {
+    const registration = await navigator.serviceWorker.getRegistration("/service-worker.js");
+    if (!current()) return;
+    const subscription = await registration?.pushManager.getSubscription();
+    if (!current()) return;
+    if (!subscription) throw new Error("Subscription unavailable");
+    pending = null;
+    request("notifications-unsubscribe", "/api/console/notifications/unsubscribe", "POST", { endpoint: subscription.endpoint }, async (status, data) => {
+      if (status === 401) {
+        clearSession();
+        notice("Your session has ended. Sign in again.");
+      } else if (status === 200 && data?.subscribed === false) {
+        notificationSubscribed = false;
+        // The server has removed the endpoint. Native cleanup cannot authorize
+        // a later page session. Await it so Enable cannot reuse an endpoint
+        // while the browser is still removing that endpoint.
+        try {
+          await subscription.unsubscribe();
+          if (!current()) return;
+          notificationSubscription = null;
+          notificationsStatus.textContent = "Notifications disabled for this browser.";
+        } catch {
+          if (current()) notificationsStatus.textContent = "The server registration was removed, but this browser subscription could not be cleared. Refresh account review before enabling notifications again.";
+        }
+      } else notificationsStatus.textContent = "Disabling notifications could not be confirmed. Try again.";
+    }, () => {
+      notificationsStatus.textContent = "Disabling notifications could not be confirmed. Try again.";
+    });
+  } catch {
+    if (current()) notificationsStatus.textContent = "Disabling notifications could not be confirmed. Refresh account review to try again.";
+  } finally {
+    if (current() && pending === "notifications-disable") {
+      pending = null;
+      render();
+    }
+  }
+});
 
 function budgetNotice(message = "", isError = false) {
   budgetFeedback.textContent = message;

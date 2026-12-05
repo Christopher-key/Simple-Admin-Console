@@ -18,6 +18,11 @@ class VerificationTests(unittest.TestCase):
             unittest.mock.call("/api/console/budget", body=None),
             unittest.mock.call("/api/console/budget/shutdown", body=b"{}"),
             unittest.mock.call("/api/console/budget/reopen", body=b"{}"),
+            unittest.mock.call("/api/console/archives", body=None),
+            unittest.mock.call("/api/console/accounts/reopen", body=b"{}"),
+            unittest.mock.call("/api/console/notifications/config", body=None),
+            unittest.mock.call("/api/console/notifications/subscribe", body=b"{}"),
+            unittest.mock.call("/api/console/notifications/unsubscribe", body=b"{}"),
         ])
 
     def test_successful_or_misconfigured_unauthenticated_control_response_is_never_accepted(self):

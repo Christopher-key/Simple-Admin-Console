@@ -1,0 +1,21 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "archives",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "methods": [
+        "get"
+      ],
+      "route": "console/archives"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

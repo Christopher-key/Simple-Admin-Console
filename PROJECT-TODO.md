@@ -1,5 +1,13 @@
 # Project to-do
 
+- [ ] Deploy automatic site-wide security lockdown. Verify the actual alert
+  source and Defender plan/costs, approve exact high-severity rules, enroll the
+  dedicated trigger-only adapter identity, configure the existing controller,
+  and test a synthetic incident plus explicit manual recovery. Current preflight
+  reports no configured alert source, an unknown Defender tier, and zero
+  exact-target security-rule candidates. Do not mark complete until a live,
+  controlled test verifies shutdown; keep reopening manual.
+
 - [ ] Separate Christopher's edits from Codex-assisted edits in GitHub activity.
   Decide on a dedicated, minimally scoped GitHub App/bot identity for automated
   pushes or pull requests, plus consistent attribution in commit messages and

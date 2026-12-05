@@ -1,0 +1,22 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "notificationUnsubscribe",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "dataType": "binary",
+      "methods": [
+        "post"
+      ],
+      "route": "console/notifications/unsubscribe"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "scriptFile": "../src/functions.cjs",
+  "entryPoint": "notificationConfig",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "request",
+      "authLevel": "anonymous",
+      "methods": [
+        "get"
+      ],
+      "route": "console/notifications/config"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "$return"
+    }
+  ]
+}

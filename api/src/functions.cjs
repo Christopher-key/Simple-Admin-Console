@@ -1,5 +1,6 @@
 const BODY_LIMIT = 4 * 1024;
-const OPERATIONS = ['login', 'session', 'logout', 'budgetStatus', 'shutdown', 'reopen', 'logs'];
+const OPERATIONS = ['login', 'session', 'logout', 'budgetStatus', 'shutdown', 'reopen', 'logs',
+  'archives', 'accountReopen', 'notificationConfig', 'notificationSubscribe', 'notificationUnsubscribe', 'archiveEvent'];
 
 class InvalidRequest extends Error {
   constructor(status = 400) {
@@ -74,9 +75,12 @@ let productionAdapter;
 function runtime() {
   if (!productionAdapter) {
     productionAdapter = Promise.all([
-      import('./auth.mjs'), import('./http.mjs'), import('./storage.mjs'), import('./control.mjs'),
-    ]).then(([{ createAuthService }, { createHttpHandlers }, { createBlobStore }, { createProductionControlService }]) => {
+      import('./auth.mjs'), import('./http.mjs'), import('./storage.mjs'), import('./control.mjs'), import('./archives.mjs'),
+    ]).then(([{ createAuthService }, { createHttpHandlers }, { createBlobStore }, { createProductionControlService }, { createProductionArchiveService }]) => {
       let handlers;
+      let archiveService;
+      try { archiveService = createProductionArchiveService(process.env); }
+      catch { /* Account review configuration is separate from admin sign-in. */ }
       try {
         const store = createBlobStore({ blobUrl: process.env.ADMIN_AUTH_BLOB_URL });
         let controlService;
@@ -86,9 +90,10 @@ function runtime() {
           authService: createAuthService({ store }),
           allowedOrigin: process.env.ADMIN_ALLOWED_ORIGIN,
           controlService,
+          archiveService,
         });
       } catch {
-        handlers = createHttpHandlers();
+        handlers = createHttpHandlers({ archiveService });
       }
       return createLegacyAdapter(handlers);
     });

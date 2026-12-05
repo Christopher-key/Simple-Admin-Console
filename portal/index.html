@@ -5,9 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
+    <meta name="theme-color" content="#153e35">
     <title>Administrator sign-in · Simple Admin Console</title>
     <link rel="stylesheet" href="styles.css">
+    <link rel="manifest" href="/manifest.webmanifest">
     <script src="login.js" defer></script>
   </head>
   <body>
@@ -77,6 +79,7 @@
             <nav class="console-nav" id="console-nav" aria-label="Administrator screens" hidden>
               <button class="control-button secondary-button" id="controls-tab" type="button" aria-pressed="true" aria-controls="budget-controls">Service controls</button>
               <button class="control-button secondary-button" id="logs-tab" type="button" aria-pressed="false" aria-controls="logs-screen">Logs</button>
+              <button class="control-button secondary-button" id="accounts-tab" type="button" aria-pressed="false" aria-controls="accounts-screen">Account review</button>
             </nav>
             <section class="service-card" id="budget-controls" aria-labelledby="budget-title" hidden>
               <div class="service-heading"><h3 id="budget-title">Simple Budget</h3><span class="service-status" id="budget-status" data-state="checking" role="status" aria-live="polite"><span aria-hidden="true"></span><span id="budget-status-label">Checking service</span></span></div>
@@ -114,6 +117,30 @@
               <p class="service-note">Latest 100 events. Earlier sign-in history was not retained. Counts include checked credentials; requests blocked by a temporary lock are excluded.</p>
               <ol class="log-events" id="log-events" aria-label="Recent administrator activity"></ol>
               <p class="feedback" id="logs-feedback" role="status" aria-live="polite" hidden></p>
+            </section>
+            <section class="service-card" id="accounts-screen" aria-labelledby="accounts-title" hidden>
+              <h3 id="accounts-title">Budget account review</h3>
+              <p class="service-description">Review accounts archived after three consecutive failed sign-ins. These signals suggest possible causes; they do not establish that an attack occurred.</p>
+              <p class="service-note">Only pseudonymous account references and review metadata appear here. Budget records and usernames remain separate.</p>
+              <button class="text-button" id="accounts-refresh" type="button">Refresh account review</button>
+              <p class="feedback" id="accounts-feedback" role="status" aria-live="polite" hidden></p>
+              <h4>Current account status</h4>
+              <div id="archive-accounts" class="archive-accounts"></div>
+              <details class="archive-history-panel">
+                <summary>Account review history</summary>
+                <p class="service-note">Archive and reopening history. Reopened entries are read-only; only a current archive can be reopened.</p>
+                <ol class="log-events" id="archive-history" aria-label="Account review history"></ol>
+              </details>
+              <section class="notification-panel" aria-labelledby="notifications-title">
+                <h4 id="notifications-title">Review notifications</h4>
+                <p class="service-note">Receive a generic notice when a Budget account needs review. Open this console and sign in to see the review details.</p>
+                <p class="service-note" id="notifications-status" role="status" aria-live="polite">Open account review to check notification availability.</p>
+                <p class="service-note" id="notifications-install-hint" hidden>On iPhone and iPad, notifications require iOS/iPadOS 16.4 or later and this console installed on the Home Screen.</p>
+                <div class="service-actions">
+                  <button class="control-button" id="notifications-enable" type="button" disabled>Enable notifications</button>
+                  <button class="control-button secondary-button" id="notifications-disable" type="button" disabled>Disable notifications</button>
+                </div>
+              </section>
             </section>
             <button class="submit-button" id="sign-out-button" type="button">Sign out</button>
           </div>

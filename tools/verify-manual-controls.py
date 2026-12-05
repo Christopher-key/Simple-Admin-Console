@@ -15,7 +15,12 @@ def verify():
     for path, body in [("/api/console/logs", None),
                        ("/api/console/budget", None),
                        ("/api/console/budget/shutdown", b"{}"),
-                       ("/api/console/budget/reopen", b"{}")]:
+                       ("/api/console/budget/reopen", b"{}"),
+                       ("/api/console/archives", None),
+                       ("/api/console/accounts/reopen", b"{}"),
+                       ("/api/console/notifications/config", None),
+                       ("/api/console/notifications/subscribe", b"{}"),
+                       ("/api/console/notifications/unsubscribe", b"{}")]:
         # Deliberately no cookie, user ID or password. Authentication must run
         # before control configuration, input validation or Azure operations.
         status, headers, raw = probe.send(path, body=body)
@@ -32,7 +37,7 @@ def verify():
         if status == 503 and data in ({"error": "auth_unavailable"}, {"error": "auth_not_configured"}):
             continue
         raise ValueError("Manual control route did not confirm anonymous denial (HTTP " + str(status) + ")")
-    return "Manual Budget and administrator log routes verified: anonymous requests denied. Live controls require private Azure configuration."
+    return "Manual Budget, administrator log and account-review routes verified: anonymous requests denied. Live controls and notifications require private Azure configuration."
 
 
 if __name__ == "__main__":

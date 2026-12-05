@@ -66,15 +66,17 @@ jobs:
       - name: Prepare isolated website and managed API packages
         run: |
           node --check portal/login.js
+          node --check portal/service-worker.js
           python3 -m json.tool portal/staticwebapp.config.json > /dev/null
+          python3 -m json.tool portal/manifest.webmanifest > /dev/null
           test ! -e .azure-static-site
           test ! -e .azure-managed-api
           install -d .azure-static-site
-          install -m 0644 portal/index.html portal/styles.css portal/login.js portal/staticwebapp.config.json .azure-static-site/
+          install -m 0644 portal/index.html portal/styles.css portal/login.js portal/staticwebapp.config.json portal/service-worker.js portal/manifest.webmanifest .azure-static-site/
           install -d .azure-managed-api/src
           install -m 0644 api/host.json api/package.json api/package-lock.json .azure-managed-api/
           install -m 0644 api/src/*.mjs api/src/*.cjs .azure-managed-api/src/
-          for endpoint in login session logout budgetStatus shutdown reopen logs; do
+          for endpoint in login session logout budgetStatus shutdown reopen logs archives accountReopen notificationConfig notificationSubscribe notificationUnsubscribe archiveEvent; do
             python3 -m json.tool "api/$endpoint/function.json" > /dev/null
             install -d ".azure-managed-api/$endpoint"
             install -m 0644 "api/$endpoint/function.json" ".azure-managed-api/$endpoint/"
@@ -104,5 +106,5 @@ jobs:
       - name: Verify public login page and fail-closed API
         run: python3 tools/verify-admin-deployment.py
 
-      - name: Verify manual control routes reject anonymous requests
+      - name: Verify controls and account review reject anonymous requests
         run: python3 tools/verify-manual-controls.py

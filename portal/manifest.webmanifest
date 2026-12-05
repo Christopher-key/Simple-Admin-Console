@@ -1,0 +1,11 @@
+{
+  "id": "/",
+  "name": "Simple Admin Console",
+  "short_name": "Admin Console",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f6f3",
+  "theme_color": "#153e35",
+  "description": "Administrator service controls and account review. Sign-in is required."
+}

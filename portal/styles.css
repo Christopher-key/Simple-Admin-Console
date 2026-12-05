@@ -149,3 +149,26 @@ input:disabled { color: #62736e; background: #f3f6f2; }
 .control-confirmation p { color: #5e604b; font-size: 12px; }
 select { width: 100%; min-height: 43px; padding: 9px; border: 1px solid #748b7a; border-radius: 8px; color: #203b34; background: white; font: inherit; font-size: 12px; }
 @media (max-width: 660px) { select { font-size: 16px; } }
+
+.archive-accounts { display: grid; gap: 15px; margin: 14px 0; }
+.archive-card { min-width: 0; padding: 18px; border: 1px solid #d5ddcc; border-radius: 10px; background: #fff; }
+.archive-card[data-status="archived"] { border-color: #e1d5b9; background: #fffcf4; }
+.archive-assessment { margin: 0 0 12px; color: #755a35; font-size: 15px; }
+.archive-card .service-note { margin: 7px 0; }
+.account-identifier { display: block; overflow-wrap: anywhere; color: #36594d; font-size: 11px; }
+.archive-state { margin: 12px 0 4px; color: #4b5e50; font-size: 12px; font-weight: 650; }
+.archive-signals { padding-left: 18px; margin: 12px 0; color: #596752; font-size: 12px; }
+.archive-signals li + li { margin-top: 6px; }
+.archive-card > .control-button { width: 100%; margin-top: 8px; }
+.archive-history-panel { margin: 20px 0; border-top: 1px solid #d9e5d7; padding-top: 16px; }
+.archive-history-panel summary { cursor: pointer; color: #36594d; font-size: 13px; font-weight: 650; }
+.notification-panel { padding-top: 16px; border-top: 1px solid #d9e5d7; }
+.notification-panel h4 { margin: 0; font-size: 14px; }
+.notification-panel .service-actions { flex-wrap: wrap; }
+.notification-panel .control-button { min-width: 135px; }
+.archive-card .control-confirmation h5 { margin: 0; font-size: 14px; }
+@media (max-width: 660px) {
+  .console-nav .control-button { flex-basis: 100%; }
+  .archive-card { padding: 13px; }
+  .archive-card .service-actions { flex-direction: column; }
+}

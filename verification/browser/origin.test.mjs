@@ -5,8 +5,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { runInNewContext } from 'node:vm';
 import functions from '../../api/src/functions.cjs';
 import { ALLOWED_ORIGIN, createHttpHandlers } from '../../api/src/http.mjs';
+import { ArchiveError } from '../../api/src/archives.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright-core');
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -28,6 +30,20 @@ let abortNextAction = false;
 let controlReads = 0;
 let logsReads = 0;
 let logsUnavailable = false;
+let archiveReads = 0;
+let archiveUnavailable = false;
+let malformedArchives = false;
+let staleNextArchive = false;
+let abortNextArchive = false;
+let notificationsConfigured = false;
+let notificationConfigReads = 0;
+const archiveActions = [];
+const notificationActions = [];
+const syntheticPublicKey = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 37)]).toString('base64url');
+const initialArchive = { accountId: Buffer.alloc(32, 91).toString('base64url'),
+  archiveId: '22222222-2222-4222-8222-222222222222', archivedAt: new Date(Date.now() - 60000).toISOString(),
+  status: 'archived', assessment: 'suspected-attack', signals: ['multiple-sources', 'rapid-failures'], failedAttempts: 3, version: 1 };
+let archiveSnapshot = { accounts: [structuredClone(initialArchive)], events: [structuredClone(initialArchive)] };
 let sessionReads = 0;
 let automaticRelocks = 0;
 let heldRequest = null;
@@ -90,6 +106,37 @@ const handlers = functions.createLegacyAdapter(createHttpHandlers({
       return structuredClone(controlState);
     },
   },
+  archiveService: {
+    async list() {
+      archiveReads++;
+      if (archiveUnavailable) throw new ArchiveError(503, 'archive_unavailable');
+      if (malformedArchives) return { accounts: [{ ...initialArchive, username: 'synthetic-budget-username',
+        password: 'synthetic-budget-password', balance: 'synthetic-budget-record' }], events: [], notificationsConfigured };
+      return { ...structuredClone(archiveSnapshot), notificationsConfigured };
+    },
+    async reopen(input) {
+      archiveActions.push(structuredClone(input));
+      if (staleNextArchive) {
+        staleNextArchive = false;
+        throw new ArchiveError(409, 'stale_archive');
+      }
+      const previous = archiveSnapshot.accounts.find(record => record.accountId === input.accountId);
+      assert.equal(input.archiveId, previous.archiveId);
+      assert.equal(input.expectedVersion, previous.version);
+      assert.ok(['user-error', 'security-reviewed'].includes(input.resolution));
+      const record = { ...previous, status: 'reopened', version: previous.version + 1,
+        reviewedAt: new Date().toISOString(), resolution: input.resolution };
+      archiveSnapshot.accounts = [record];
+      archiveSnapshot.events.push(record);
+      return structuredClone(record);
+    },
+    notificationConfig() {
+      notificationConfigReads++;
+      return { configured: notificationsConfigured, publicKey: notificationsConfigured ? syntheticPublicKey : null };
+    },
+    async subscribe(input) { notificationActions.push({ action: 'subscribe', ...input }); return { subscribed: true }; },
+    async unsubscribe(input) { notificationActions.push({ action: 'unsubscribe', ...input }); return { subscribed: false }; },
+  },
 }));
 const routes = new Map();
 for (const operation of ['login', 'session', 'logout']) {
@@ -101,6 +148,38 @@ routes.set('/api/console/budget', 'budgetStatus');
 routes.set('/api/console/budget/shutdown', 'shutdown');
 routes.set('/api/console/budget/reopen', 'reopen');
 routes.set('/api/console/logs', 'logs');
+routes.set('/api/console/archives', 'archives');
+routes.set('/api/console/accounts/reopen', 'accountReopen');
+routes.set('/api/console/notifications/config', 'notificationConfig');
+routes.set('/api/console/notifications/subscribe', 'notificationSubscribe');
+routes.set('/api/console/notifications/unsubscribe', 'notificationUnsubscribe');
+
+// Exercise the actual worker with a hostile payload. No payload parsing,
+// network, caches, credential storage, or proof channel is available to it.
+const workerListeners = new Map();
+const shownNotices = [];
+const workerWindows = [];
+const openedWindows = [];
+runInNewContext(await readFile(root + 'portal/service-worker.js', 'utf8'), { URL,
+  self: { location: { origin: ALLOWED_ORIGIN }, skipWaiting: async () => {},
+    addEventListener: (name, callback) => workerListeners.set(name, callback),
+    registration: { showNotification: async (title, options) => shownNotices.push({ title, options }) },
+    clients: { matchAll: async () => workerWindows, openWindow: async destination => openedWindows.push(destination) } } });
+assert.deepEqual([...workerListeners.keys()].sort(), ['install', 'notificationclick', 'push']);
+let workerPending;
+workerListeners.get('push')({ data: { json() { throw new Error('Push payload must never be read'); }, text() { throw new Error('Push payload must never be read'); } },
+  waitUntil(promise) { workerPending = promise; } });
+await workerPending;
+assert.equal(shownNotices.length, 1);
+assert.equal(JSON.stringify(shownNotices).includes(initialArchive.accountId), false);
+assert.equal(shownNotices[0].title, 'Budget account requires review');
+assert.equal(Object.hasOwn(shownNotices[0].options, 'data'), false);
+let closedNotice = false;
+workerWindows.push({ url: ALLOWED_ORIGIN + '/private-operator-page', navigate: async () => { throw new Error('Window closed'); } });
+workerListeners.get('notificationclick')({ notification: { close() { closedNotice = true; } }, waitUntil(promise) { workerPending = promise; } });
+await workerPending;
+assert.equal(closedNotice, true);
+assert.deepEqual(openedWindows, [ALLOWED_ORIGIN + '/?view=accounts']);
 
 const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
 try {
@@ -144,6 +223,40 @@ try {
   let redirectTargets = 0;
   const posts = [];
   await context.addInitScript(() => {
+    // A local browser API fixture exercises permission and subscription flow
+    // without contacting a push provider or displaying a permission prompt.
+    const push = window.__pushMock = { permission: 'default', permissionCalls: 0, registrations: 0,
+      subscriptions: 0, cleanups: 0, existing: false, cleanupHeld: false, releaseCleanup: null };
+    const subscription = { endpoint: 'https://fcm.googleapis.com/fcm/send/synthetic-browser-endpoint',
+      async unsubscribe() {
+        push.cleanups++;
+        if (push.cleanupHeld) await new Promise(resolve => { push.releaseCleanup = resolve; });
+        push.existing = false;
+        return true;
+      } };
+    const registration = { active: { state: 'activated' }, pushManager: {
+      async getSubscription() { return push.existing ? subscription : null; },
+      async subscribe(options) {
+        if (options.userVisibleOnly !== true || options.applicationServerKey.length !== 65 || options.applicationServerKey[0] !== 4)
+          throw new Error('Invalid synthetic push options');
+        push.subscriptions++;
+        push.existing = true;
+        return subscription;
+      },
+    } };
+    Object.defineProperty(window, 'Notification', { configurable: true, value: {
+      get permission() { return push.permission; },
+      async requestPermission() { push.permissionCalls++; push.permission = 'granted'; return push.permission; },
+    } });
+    Object.defineProperty(window, 'PushManager', { configurable: true, value: class {} });
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
+      async register(path, options) {
+        if (path !== '/service-worker.js' || options.scope !== '/') throw new Error('Unexpected synthetic worker registration');
+        push.registrations++;
+        return registration;
+      },
+      async getRegistration() { return push.existing ? registration : undefined; },
+    } });
     const originalFetch = window.fetch.bind(window);
     window.fetch = (url, options = {}) => {
       if (String(url).startsWith('/api/')) {
@@ -171,6 +284,10 @@ try {
       if (request.method() === 'POST') posts.push({ operation, origin: headers.origin, referer: headers.referer, baseline: url.searchParams.has('bad_policy') });
       if (['shutdown', 'reopen'].includes(operation) && abortNextAction) {
         abortNextAction = false;
+        return route.abort();
+      }
+      if (operation === 'accountReopen' && abortNextArchive) {
+        abortNextArchive = false;
         return route.abort();
       }
       if (operation === 'logout' && redirectLogout) {
@@ -207,10 +324,12 @@ try {
       }
       return route.fulfill({ status: reply.status, headers: reply.headers, body: reply.body });
     }
-    const files = { '/private-operator-page': 'index.html', '/styles.css': 'styles.css', '/login.js': 'login.js' };
+    const files = { '/': 'index.html', '/private-operator-page': 'index.html', '/styles.css': 'styles.css', '/login.js': 'login.js',
+      '/service-worker.js': 'service-worker.js', '/manifest.webmanifest': 'manifest.webmanifest' };
     if (!files[url.pathname]) return route.fulfill({ status: 204 });
     const contentType = files[url.pathname].endsWith('.html') ? 'text/html'
-      : files[url.pathname].endsWith('.css') ? 'text/css' : 'text/javascript';
+      : files[url.pathname].endsWith('.css') ? 'text/css'
+        : files[url.pathname].endsWith('.webmanifest') ? 'application/manifest+json' : 'text/javascript';
     return route.fulfill({ status: 200, contentType, headers: { 'Referrer-Policy': 'no-referrer' },
       body: await readFile(root + 'portal/' + files[url.pathname]) });
   });
@@ -224,6 +343,10 @@ try {
   assert.equal(await page.locator('#console-nav').isVisible(), false);
   assert.equal(await page.locator('#logs-screen').isVisible(), false);
   assert.equal(logsReads, 0);
+  assert.equal(archiveReads, 0);
+  assert.equal(notificationConfigReads, 0);
+  assert.equal(await page.locator('#accounts-screen').isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__pushMock.permissionCalls), 0);
 
   await page.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
   await page.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
@@ -375,18 +498,20 @@ try {
   assert.equal(await page.locator('#failed-login-total').textContent(), '—');
   assert.equal(await page.locator('#log-events li').count(), 0);
 
-  const signIn = async (target = page) => {
+  const signIn = async (target = page, view = 'controls') => {
     await target.getByLabel('Administrator ID', { exact: true }).fill('synthetic-browser-admin');
     await target.getByLabel('Password', { exact: true }).fill('synthetic-browser-password-only');
     await target.getByRole('button', { name: 'Sign in', exact: true }).click();
     await target.getByRole('heading', { name: 'You’re signed in' }).waitFor();
-    await target.waitForFunction(() => ['Open', 'Shutdown'].includes(document.querySelector('#budget-status-label').textContent));
+    if (view === 'accounts') await target.locator('.archive-card').first().waitFor();
+    else await target.waitForFunction(() => ['Open', 'Shutdown'].includes(document.querySelector('#budget-status-label').textContent));
   };
   const assertLocked = async (target = page) => {
     assert.equal(await target.locator('#login-form').isVisible(), true);
     assert.equal(await target.locator('#session-panel').isVisible(), false);
     assert.equal(await target.locator('#budget-controls').isVisible(), false);
     assert.equal(await target.locator('#logs-screen').isVisible(), false);
+    assert.equal(await target.locator('#accounts-screen').isVisible(), false);
     assert.equal(await target.locator('#console-nav').isVisible(), false);
     assert.equal(await target.locator('.intro-panel').isVisible(), true);
     assert.equal(await target.locator('.login-layout').evaluate(element => element.classList.contains('is-unlocked')), false);
@@ -394,6 +519,8 @@ try {
     assert.equal(await target.locator('#admin-password').getAttribute('type'), 'password');
     assert.equal(await target.locator('#failed-login-total').textContent(), '—');
     assert.equal(await target.locator('#log-events li').count(), 0);
+    assert.equal(await target.locator('.archive-card').count(), 0);
+    assert.equal(await target.locator('#archive-history li').count(), 0);
   };
   const waitReady = async (target = page) => {
     await target.waitForFunction(() => document.querySelector('#sign-in-status').dataset.state === 'available'
@@ -405,6 +532,148 @@ try {
     await assertLocked();
   };
 
+  // Account review is protected metadata. It gives cautious explanations,
+  // never a confirmed diagnosis or an account's credentials or budget data.
+  await signIn();
+  assert.equal(archiveReads, 0);
+  await page.getByRole('button', { name: 'Account review', exact: true }).click();
+  await page.getByRole('heading', { name: 'Suspected attack—review needed', exact: true }).waitFor();
+  assert.equal(archiveReads, 1);
+  assert.ok((await page.locator('#accounts-screen').textContent()).includes('do not establish that an attack occurred'));
+  assert.equal(await page.locator('.account-identifier').first().textContent(), initialArchive.accountId);
+  assert.equal(await page.locator('#archive-history li').count(), 1);
+  assert.equal(notificationConfigReads, 0);
+  assert.equal(await page.getByRole('button', { name: 'Enable notifications', exact: true }).isEnabled(), false);
+  assert.equal(await page.evaluate(() => window.__pushMock.permissionCalls + window.__pushMock.registrations), 0);
+
+  // Preparing and cancelling changes no server state; a reason and a separate
+  // confirmation are required. Conflicts and lost replies require refresh.
+  const accountReopen = () => page.getByRole('button', { name: 'Reopen account', exact: true });
+  const accountConfirm = () => page.getByRole('button', { name: 'Confirm account reopening', exact: true });
+  await accountReopen().click();
+  assert.equal(await accountConfirm().isEnabled(), false);
+  assert.equal(archiveActions.length, 0);
+  await page.getByRole('button', { name: 'Cancel account reopening', exact: true }).click();
+  assert.equal(await page.locator('#account-confirmation').count(), 0);
+  assert.equal(archiveActions.length, 0);
+  await accountReopen().click();
+  await page.getByLabel('Account reopening reason', { exact: true }).selectOption('user-error');
+  staleNextArchive = true;
+  await accountConfirm().click();
+  await page.getByText('The account state changed. Refresh account review before trying again.', { exact: true }).waitFor();
+  assert.equal(archiveActions.length, 1);
+  assert.equal(await accountReopen().isEnabled(), false);
+  assert.deepEqual(archiveActions[0], { accountId: initialArchive.accountId, archiveId: initialArchive.archiveId,
+    expectedVersion: 1, resolution: 'user-error' });
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await accountReopen().waitFor();
+  await accountReopen().click();
+  await page.getByLabel('Account reopening reason', { exact: true }).selectOption('security-reviewed');
+  abortNextArchive = true;
+  await accountConfirm().click();
+  await page.getByText('The reopening result could not be confirmed. Refresh account review before taking further action.', { exact: true }).waitFor();
+  assert.equal(archiveActions.length, 1);
+  assert.equal(await accountReopen().isEnabled(), false);
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await accountReopen().click();
+  await page.getByLabel('Account reopening reason', { exact: true }).selectOption('security-reviewed');
+  await accountConfirm().click();
+  await page.getByText(/Security reviewed.*Read-only history/).waitFor();
+  assert.equal(archiveActions.length, 2);
+  assert.equal(await accountReopen().count(), 0);
+  assert.equal(await page.locator('#archive-history li').count(), 2);
+
+  // Malformed and unavailable results cannot retain actionable account state.
+  malformedArchives = true;
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await page.getByText('Account review could not be loaded. Refresh account review to try again.', { exact: true }).waitFor();
+  assert.equal(await page.locator('.archive-card').count(), 0);
+  assert.ok(!(await page.locator('#accounts-screen').textContent()).includes('synthetic-budget-'));
+  malformedArchives = false;
+  archiveUnavailable = true;
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await page.getByText('Account review could not be loaded. Refresh account review to try again.', { exact: true }).waitFor();
+  assert.equal(await page.locator('.archive-card').count(), 0);
+  archiveUnavailable = false;
+  archiveSnapshot = { accounts: [structuredClone(initialArchive)], events: [structuredClone(initialArchive)] };
+  notificationsConfigured = true;
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await page.getByRole('button', { name: 'Enable notifications', exact: true }).waitFor({ state: 'visible' });
+  await page.waitForFunction(() => !document.querySelector('#notifications-enable').disabled);
+  const accountText = await page.locator('#accounts-screen').textContent();
+  assert.ok(!accountText.includes('synthetic-budget-'));
+  assert.equal(await page.evaluate(() => window.__pushMock.permissionCalls + window.__pushMock.registrations), 0);
+
+  // Permission and browser subscription creation happen only after Enable.
+  await page.getByRole('button', { name: 'Enable notifications', exact: true }).click();
+  await page.getByText('Notifications enabled for this browser.', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => ({ permission: window.__pushMock.permissionCalls,
+    registrations: window.__pushMock.registrations, subscriptions: window.__pushMock.subscriptions })),
+    { permission: 1, registrations: 1, subscriptions: 1 });
+  assert.deepEqual(notificationActions, [{ action: 'subscribe', endpoint: 'https://fcm.googleapis.com/fcm/send/synthetic-browser-endpoint' }]);
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await page.getByText('This browser has a notification subscription. Enable notifications to confirm registration, or disable notifications.', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Disable notifications', exact: true }).isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.__pushMock.permissionCalls), 1);
+  await page.evaluate(() => { window.__pushMock.cleanupHeld = true; });
+  await page.getByRole('button', { name: 'Disable notifications', exact: true }).click();
+  await page.waitForFunction(() => window.__pushMock.cleanups === 1);
+  assert.equal(await page.getByRole('button', { name: 'Enable notifications', exact: true }).isEnabled(), false,
+    'Enable stays disabled while the old browser endpoint is being removed.');
+  await page.evaluate(() => window.__pushMock.releaseCleanup());
+  await page.getByText('Notifications disabled for this browser.', { exact: true }).waitFor();
+  assert.equal(notificationActions.at(-1).action, 'unsubscribe');
+  assert.equal(await page.getByRole('button', { name: 'Disable notifications', exact: true }).isEnabled(), false);
+  assert.equal(await page.evaluate(() => window.__pushMock.permissionCalls), 1);
+
+  // Account reads, reopening, and notification config also clear the whole
+  // protected console on 401, before any metadata can remain visible.
+  expiresAt = Date.now() - 1;
+  await page.getByRole('button', { name: 'Refresh account review', exact: true }).click();
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  await assertLocked();
+  await signIn();
+  const deniedNotificationConfig = holdRequest('notificationConfig', { before: true });
+  await page.getByRole('button', { name: 'Account review', exact: true }).click();
+  await deniedNotificationConfig.arrived;
+  expiresAt = Date.now() - 1;
+  deniedNotificationConfig.release();
+  await deniedNotificationConfig.finished;
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  await assertLocked();
+  await signIn();
+  await page.getByRole('button', { name: 'Account review', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('#notifications-enable').disabled);
+  await accountReopen().click();
+  await page.getByLabel('Account reopening reason', { exact: true }).selectOption('user-error');
+  expiresAt = Date.now() - 1;
+  await accountConfirm().click();
+  await page.getByText('Your session has ended. Sign in again.', { exact: true }).waitFor();
+  await assertLocked();
+  assert.equal(archiveActions.length, 2, 'Expired sessions never reach the account reopening service.');
+
+  // A reopening can finish after blur. Never replay it or display its late
+  // response, and retain the uncertain-action warning across readiness checks.
+  await signIn();
+  await page.getByRole('button', { name: 'Account review', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('#notifications-enable').disabled);
+  const delayedAccount = holdRequest('accountReopen');
+  await accountReopen().click();
+  await page.getByLabel('Account reopening reason', { exact: true }).selectOption('user-error');
+  await accountConfirm().click();
+  await delayedAccount.arrived;
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await assertLocked();
+  const accountLockMessage = 'Console locked. An account reopening may still complete. Sign in again and refresh account review before taking further action.';
+  assert.equal(await page.locator('#form-feedback').textContent(), accountLockMessage);
+  delayedAccount.release();
+  await delayedAccount.finished;
+  await resume();
+  assert.equal(await page.locator('#form-feedback').textContent(), accountLockMessage);
+  assert.equal(archiveActions.length, 3);
+  archiveSnapshot = { accounts: [structuredClone(initialArchive)], events: [structuredClone(initialArchive)] };
+  notificationsConfigured = false;
+
   // An active HttpOnly cookie cannot authorize any protected endpoint alone.
   await signIn();
   const beforeCookieOnlyActions = controlActions.length;
@@ -412,7 +681,8 @@ try {
   assert.ok(liveSessionCookies.some(cookie => cookie.httpOnly && cookie.value === token));
   const cookieOnlyStatuses = [];
   for (const [path, method] of [['session', 'GET'], ['logs', 'GET'], ['budget', 'GET'],
-    ['budget/shutdown', 'POST'], ['budget/reopen', 'POST']]) {
+    ['budget/shutdown', 'POST'], ['budget/reopen', 'POST'], ['archives', 'GET'], ['accounts/reopen', 'POST'],
+    ['notifications/config', 'GET'], ['notifications/subscribe', 'POST'], ['notifications/unsubscribe', 'POST']]) {
     // Keep the same active synthetic cookie so each endpoint independently
     // receives cookie-only access rather than an anonymous request.
     await context.addCookies(liveSessionCookies);
@@ -424,7 +694,7 @@ try {
       return reply.status;
     }, { path, method }));
   }
-  assert.deepEqual(cookieOnlyStatuses, [401, 401, 401, 401, 401]);
+  assert.deepEqual(cookieOnlyStatuses, Array(10).fill(401));
   await context.addCookies(liveSessionCookies);
   assert.equal(controlActions.length, beforeCookieOnlyActions);
   assert.equal(await page.evaluate(() => document.cookie), '', 'The session cookie remains HttpOnly.');
@@ -557,6 +827,20 @@ try {
   await hiddenPage.close();
   await resume();
 
+  // A notification URL carries only the public screen choice. Opening it
+  // while locked cannot load account metadata or bypass credential entry.
+  const notificationPage = await context.newPage();
+  const beforeNotificationLinkReads = archiveReads;
+  await notificationPage.goto(ALLOWED_ORIGIN + '/?view=accounts');
+  await waitReady(notificationPage);
+  await assertLocked(notificationPage);
+  assert.equal(archiveReads, beforeNotificationLinkReads);
+  await signIn(notificationPage, 'accounts');
+  assert.equal(await notificationPage.locator('#accounts-screen').isVisible(), true);
+  assert.equal(await notificationPage.locator('#budget-controls').isVisible(), false);
+  await notificationPage.close();
+  await resume();
+
   // Activity midway through the fixed ten-minute lease does not extend it.
   // A slightly slow device clock is accepted, but can never extend the local
   // lease beyond ten minutes. Virtual time avoids a real ten-minute test wait.
@@ -575,7 +859,7 @@ try {
     assert.ok(!post.referer.includes('private-operator-page') && !post.referer.includes('synthetic-do-not-transmit'));
   }
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
-  console.log('Browser security regression passed: page-memory proof, lifecycle relocking, ignored late replies and a fixed ten-minute lease protect controls and logs. Manual controls, cookie-only denial, Origin/Referer privacy, redirects and empty browser storage passed.');
+  console.log('Browser security regression passed: controls, logs, metadata-only account review, explicit reopening, stale/unknown outcomes, generic notifications, permission-on-click, subscription cleanup, page-memory proof, lifecycle relocking, fixed ten-minute lease, cookie-only denial, Origin/Referer privacy, redirects and empty browser storage.');
 } finally {
   await browser.close();
 }
